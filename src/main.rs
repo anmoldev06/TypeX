@@ -506,6 +506,10 @@ impl eframe::App for TypeXApp {
 
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let Some(_instance_guard) = typex::sys_win::acquire_single_instance_or_focus(!start_minimized)
+    else {
+        return Ok(());
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 740.0])
         .with_min_inner_size([880.0, 600.0])

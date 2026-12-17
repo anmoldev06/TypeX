@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, MAX_PATH};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{
@@ -14,6 +17,36 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Ensures only one TypeX instance runs. If already running, focuses the existing window and returns None.
+pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<SingleInstanceGuard> {
+    let name: Vec<u16> = "Local\\TypeX_SingleInstance_Mutex_v1\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            if restore_existing {
+                crate::paste::restore_window_by_title("TypeX");
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
 
 /// Mutes the default Windows audio output endpoint while recording, returning the previous mute state.
 pub fn mute_output_for_dictation() -> Option<bool> {
