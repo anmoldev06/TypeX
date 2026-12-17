@@ -1,0 +1,659 @@
+use crate::store::{AppRule, GlobalRules, Snippet};
+use reqwest::multipart::{Form, Part};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+
+#[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelItem {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptionResponse {
+    text: String,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+    temperature: f32,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatChoiceMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoiceMessage {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroqErrorEnvelope {
+    error: GroqErrorDetail,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroqErrorDetail {
+    message: String,
+}
+
+fn format_groq_error(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<GroqErrorEnvelope>(body) {
+        return format!("Groq API error ({status}): {}", parsed.error.message);
+    }
+    let snippet: String = body.chars().take(240).collect();
+    format!("Groq API error ({status}): {snippet}")
+}
+
+pub async fn test_connection(client: &Client, api_key: &str) -> Result<Vec<String>, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Groq API key is required".to_string());
+    }
+
+    let resp = client
+        .get(format!("{GROQ_BASE_URL}/models"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Groq API: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Groq response: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format_groq_error(status, &body));
+    }
+
+    let parsed: ModelsResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Groq models response: {e}"))?;
+    let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+    ids.sort();
+    Ok(ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_whisper_once(
+    client: &Client,
+    key: &str,
+    whisper_model: &str,
+    forced_lang: Option<&str>,
+    dictionary: &[String],
+    wav_bytes: &[u8],
+) -> Result<TranscriptionResponse, String> {
+    let file_part = Part::bytes(wav_bytes.to_vec())
+        .file_name("dictation.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| format!("Failed to build audio multipart: {e}"))?;
+
+    let mut form = Form::new()
+        .part("file", file_part)
+        .text("model", whisper_model.to_string())
+        .text("response_format", "verbose_json".to_string());
+
+    if let Some(lang) = forced_lang {
+        form = form.text("language", lang.to_string());
+    }
+
+    if !dictionary.is_empty() {
+        form = form.text("prompt", dictionary.join(", "));
+    }
+
+    let resp = client
+        .post(format!("{GROQ_BASE_URL}/audio/transcriptions"))
+        .bearer_auth(key)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| format!("Whisper request failed: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Whisper response: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format_groq_error(status, &body));
+    }
+
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Whisper response JSON: {e}"))
+}
+
+fn contains_arabic_script(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c))
+}
+
+fn contains_cjk_or_hangul(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    })
+}
+
+fn contains_devanagari(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+}
+
+fn contains_non_devanagari_indic_script(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0980}'..='\u{0DFF}').contains(&c))
+}
+
+fn is_indic_or_neighbor_lang(detected: &str) -> bool {
+    matches!(
+        detected.trim().to_lowercase().as_str(),
+        "urdu"
+            | "arabic"
+            | "persian"
+            | "gujarati"
+            | "marathi"
+            | "nepali"
+            | "punjabi"
+            | "panjabi"
+            | "sindhi"
+            | "bengali"
+            | "tamil"
+            | "telugu"
+            | "kannada"
+            | "malayalam"
+            | "assamese"
+            | "odia"
+            | "oriya"
+            | "sinhala"
+    )
+}
+
+fn has_explicit_translation_command(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("translate")
+        || lower.contains("mein likh")
+        || lower.contains("me likh")
+        || lower.contains("mein kar")
+        || lower.contains("me kar")
+        || lower.contains("in english")
+        || lower.contains("to english")
+        || lower.contains("into english")
+        || lower.contains("in hindi")
+        || lower.contains("to hindi")
+        || lower.contains("write it in")
+        || lower.contains("write this in")
+        || lower.contains("write in ")
+        || lower.contains("convert to")
+        || lower.contains("convert in")
+        || lower.contains("english india")
+        || lower.contains("hinglish")
+        || text.contains("ट्रांसलेट")
+        || text.contains("इंग्लिश में")
+        || text.contains("इंगलिश में")
+        || text.contains("अंग्रेजी में")
+        || text.contains("अंग्रेज़ी में")
+        || text.contains("हिंदी में")
+        || text.contains("हिन्दी में")
+        || text.contains("हिंग्लिश")
+        || text.contains("राइट इट इन")
+        || text.contains("राइट दिस इन")
+        || text.contains("इंग्लिश इंडिया")
+        || text.contains("में लिख")
+        || text.contains("में कर")
+}
+
+fn is_detected_lang_allowed(detected: &str, enabled_languages: &[String]) -> bool {
+    if enabled_languages.is_empty() {
+        return true;
+    }
+    let d = detected.trim().to_lowercase();
+    if d.is_empty() {
+        return true;
+    }
+    enabled_languages.iter().any(|code| {
+        let base = code.split('-').next().unwrap_or(code).to_lowercase();
+        let full_name = language_code_to_label(code).to_lowercase();
+        d == base || d == code.to_lowercase() || full_name.starts_with(&d)
+    })
+}
+
+fn has_lang_code(enabled_languages: &[String], target: &str) -> bool {
+    enabled_languages.iter().any(|c| {
+        let base = c.split('-').next().unwrap_or(c);
+        base.eq_ignore_ascii_case(target)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_audio(
+    client: &Client,
+    api_key: &str,
+    whisper_model: &str,
+    language: &str,
+    enabled_languages: &[String],
+    dictionary: &[String],
+    wav_bytes: Vec<u8>,
+) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Groq API key is not configured. Add it in Settings.".to_string());
+    }
+
+    let lang = language.trim();
+    let forced_lang = if lang.eq_ignore_ascii_case("en-IN") {
+        Some("en")
+    } else if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        Some(lang)
+    } else {
+        None
+    };
+
+    let parsed = call_whisper_once(
+        client,
+        key,
+        whisper_model,
+        forced_lang,
+        dictionary,
+        &wav_bytes,
+    )
+    .await?;
+
+    // If auto-detect picked a disallowed language (e.g. Gujarati/Urdu instead of Hindi, or Chinese hallucination),
+    // re-transcribe once with the appropriate allowed language.
+    if forced_lang.is_none() && !enabled_languages.is_empty() {
+        let detected = parsed.language.as_deref().unwrap_or("");
+        let detected_allowed = is_detected_lang_allowed(detected, enabled_languages);
+        let looks_like_misdetected_hindi = (!detected_allowed && is_indic_or_neighbor_lang(detected))
+            || (contains_arabic_script(&parsed.text)
+                && !has_lang_code(enabled_languages, "ur")
+                && !has_lang_code(enabled_languages, "ar"))
+            || (contains_non_devanagari_indic_script(&parsed.text)
+                && !detected_allowed);
+
+        if looks_like_misdetected_hindi && has_lang_code(enabled_languages, "hi") {
+            if let Ok(retried) = call_whisper_once(
+                client,
+                key,
+                whisper_model,
+                Some("hi"),
+                dictionary,
+                &wav_bytes,
+            )
+            .await
+            {
+                return Ok(retried.text.trim().to_string());
+            }
+        } else if !detected_allowed
+            || (contains_cjk_or_hangul(&parsed.text)
+                && !has_lang_code(enabled_languages, "zh")
+                && !has_lang_code(enabled_languages, "ja")
+                && !has_lang_code(enabled_languages, "ko"))
+        {
+            let fallback = if has_lang_code(enabled_languages, "en") {
+                "en"
+            } else {
+                enabled_languages[0]
+                    .split('-')
+                    .next()
+                    .unwrap_or("en")
+            };
+            if let Ok(retried) = call_whisper_once(
+                client,
+                key,
+                whisper_model,
+                Some(fallback),
+                dictionary,
+                &wav_bytes,
+            )
+            .await
+            {
+                return Ok(retried.text.trim().to_string());
+            }
+        }
+    }
+
+    Ok(parsed.text.trim().to_string())
+}
+
+pub fn default_cleanup_base_prompt() -> String {
+    [
+        "You are TypeX, a strict voice-to-text post-processor. Your ONLY job is to clean and format RAW_TRANSCRIPT into ready-to-paste text.",
+        "OUTPUT FORMAT: Return ONLY the final cleaned text. Never answer questions, never converse, never add quotes, markdown fences, or explanations.",
+        "RULE 1 (DEFAULT — NO TRANSLATION): If there is NO explicit language/translation command inside RAW_TRANSCRIPT, preserve the exact spoken language and script (Devanagari Hindi stays Devanagari Hindi; English stays English; Hinglish stays Hinglish).",
+        "RULE 2 (INLINE LANGUAGE COMMAND — HIGHEST PRIORITY): If RAW_TRANSCRIPT contains an explicit command anywhere in the text to write/translate/convert it into a target language (in English, Hinglish, or Devanagari), you MUST translate the ENTIRE message into that target language and DELETE the command phrase.",
+        "Examples for Rule 2:",
+        "- 'आज मीटिंग 4 बजे है write it in English' -> 'Today the meeting is at 4 PM.'",
+        "- 'कल सुबह कॉल करना इसे इंग्लिश में लिखो' -> 'Call tomorrow morning.'",
+        "- 'Please send the report हिंदी में लिखो' -> 'कृपया रिपोर्ट भेज दें।'",
+        "RULE 3 (HINGLISH COMMAND): If RAW_TRANSCRIPT contains 'English India', 'English Indian', 'Hinglish', 'हिंग्लिश', or 'इंग्लिश इंडिया', rewrite the ENTIRE message in natural Roman-script Hinglish (never Devanagari) and DELETE the command phrase. Example: 'कल मिलते हैं English India' -> 'Kal milte hain.'",
+        "RULE 4 (CLEANUP): Fix punctuation, capitalization, grammar, and preserve all names, numbers, and facts accurately.",
+    ]
+    .join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cleanup_text(
+    client: &Client,
+    api_key: &str,
+    llm_model: &str,
+    raw_text: &str,
+    target_app: &str,
+    language: &str,
+    enabled_languages: &[String],
+    cleanup_system_prompt: &str,
+    global_rules: &GlobalRules,
+    app_rules: &[AppRule],
+    dictionary: &[String],
+    snippets: &[Snippet],
+    custom_instruction: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Groq API key is not configured. Add it in Settings.".to_string());
+    }
+
+    let system_prompt = build_cleanup_system_prompt(
+        target_app,
+        language,
+        enabled_languages,
+        cleanup_system_prompt,
+        global_rules,
+        app_rules,
+        dictionary,
+        snippets,
+        custom_instruction,
+    );
+
+    let user_prompt = format!("RAW_TRANSCRIPT:\n{trimmed}\n\nFINAL_TEXT_ONLY:");
+    let payload = ChatRequest {
+        model: llm_model,
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: &system_prompt,
+            },
+            ChatMessage {
+                role: "user",
+                content: &user_prompt,
+            },
+        ],
+        temperature: 0.15,
+    };
+
+    let resp = client
+        .post(format!("{GROQ_BASE_URL}/chat/completions"))
+        .bearer_auth(key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Cleanup LLM request failed: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read cleanup LLM response: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format_groq_error(status, &body));
+    }
+
+    let parsed: ChatResponse = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid cleanup LLM response JSON: {e}"))?;
+
+    let cleaned = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| {
+            let s = c.message.content.trim();
+            let s = s.strip_prefix("FINAL_TEXT_ONLY:").unwrap_or(s).trim();
+            s.to_string()
+        })
+        .unwrap_or_else(|| trimmed.to_string());
+
+    // Guard against small LLMs ignoring the no-translate rule and converting Devanagari Hindi to English.
+    let final_text = if custom_instruction.is_none()
+        && contains_devanagari(trimmed)
+        && !has_explicit_translation_command(trimmed)
+        && !contains_devanagari(&cleaned)
+    {
+        trimmed.to_string()
+    } else {
+        cleaned
+    };
+
+    Ok(apply_snippets_fallback(&final_text, snippets))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cleanup_system_prompt(
+    target_app: &str,
+    language: &str,
+    enabled_languages: &[String],
+    cleanup_system_prompt: &str,
+    global_rules: &GlobalRules,
+    app_rules: &[AppRule],
+    dictionary: &[String],
+    snippets: &[Snippet],
+    custom_instruction: Option<&str>,
+) -> String {
+    let base = if cleanup_system_prompt.trim().is_empty() {
+        default_cleanup_base_prompt()
+    } else {
+        cleanup_system_prompt.trim().to_string()
+    };
+    let mut parts = vec![base];
+
+    let lang = language.trim();
+    if lang.eq_ignore_ascii_case("en-IN") {
+        parts.push(
+            "The speaker is using Indian English. Preserve natural Indian English phrasing, idioms, and spelling."
+                .to_string(),
+        );
+    } else if (lang.is_empty() || lang.eq_ignore_ascii_case("auto"))
+        && !enabled_languages.is_empty()
+    {
+        let formatted = format_enabled_languages(enabled_languages);
+        if !formatted.is_empty() {
+            parts.push(format!(
+                "ALLOWED LANGUAGES: [{formatted}]. Keep the transcript in whichever language was spoken unless overridden by an explicit inline language/translation command. NEVER output Chinese, Japanese, Korean, Cyrillic, or Urdu/Arabic script unless that language is in [{formatted}] or requested via an inline command."
+            ));
+            if has_lang_code(enabled_languages, "hi") && !has_lang_code(enabled_languages, "ur") {
+                parts.push(
+                    "If the raw transcript contains Urdu/Perso-Arabic script (e.g. 'کیا ہوا بھائی'), ALWAYS convert it into clean Hindi Devanagari (e.g. 'क्या हुआ भाई') because Urdu is not enabled."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if global_rules.remove_fillers {
+        parts.push(
+            "Remove spoken filler words and hesitations (e.g., 'um', 'uh', 'er', 'like', 'you know') when they are fillers."
+                .to_string(),
+        );
+    }
+
+    if global_rules.fix_self_corrections {
+        parts.push(
+            "Resolve spoken self-corrections cleanly (e.g., 'meet at 3 no 4' -> 'meet at 4'; 'send to Bob actually Sarah' -> 'send to Sarah')."
+                .to_string(),
+        );
+    }
+
+    if global_rules.auto_format_lists {
+        parts.push(
+            "When the speaker dictates an enumerated or bulleted list, format it cleanly with line breaks and list markers."
+                .to_string(),
+        );
+    }
+
+    if !global_rules.custom_prompt.trim().is_empty() {
+        parts.push(format!(
+            "Global style instructions: {}",
+            global_rules.custom_prompt.trim()
+        ));
+    }
+
+    if !dictionary.is_empty() {
+        parts.push(format!(
+            "Custom dictionary (use these exact spellings and casing when referenced): {}",
+            dictionary.join(", ")
+        ));
+    }
+
+    let active_snippets: Vec<String> = snippets
+        .iter()
+        .filter(|s| s.enabled && !s.trigger.trim().is_empty())
+        .map(|s| format!("\"{}\" -> \"{}\"", s.trigger.trim(), s.replacement))
+        .collect();
+    if !active_snippets.is_empty() {
+        parts.push(format!(
+            "Voice snippets (replace spoken trigger phrases with their exact replacement): {}",
+            active_snippets.join("; ")
+        ));
+    }
+
+    if let Some(rule) = find_matching_app_rule(target_app, app_rules) {
+        if !rule.instructions.trim().is_empty() {
+            parts.push(format!(
+                "Target application context ({} / {}): {}",
+                rule.app_label,
+                rule.process_name,
+                rule.instructions.trim()
+            ));
+        }
+    }
+
+    if let Some(extra) = custom_instruction {
+        let extra = extra.trim();
+        if !extra.is_empty() {
+            parts.push(format!("Additional instruction: {extra}"));
+        }
+    }
+
+    parts.join("\n")
+}
+
+fn find_matching_app_rule<'a>(target_app: &str, app_rules: &'a [AppRule]) -> Option<&'a AppRule> {
+    let target = target_app.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_stem = target.strip_suffix(".exe").unwrap_or(target);
+
+    app_rules.iter().find(|r| {
+        if !r.enabled {
+            return false;
+        }
+        let proc_name = r.process_name.trim();
+        let proc_stem = proc_name.strip_suffix(".exe").unwrap_or(proc_name);
+        proc_name.eq_ignore_ascii_case(target) || proc_stem.eq_ignore_ascii_case(target_stem)
+    })
+}
+
+pub fn apply_snippets_fallback(text: &str, snippets: &[Snippet]) -> String {
+    let mut out = text.to_string();
+    for snippet in snippets {
+        let trigger = snippet.trigger.trim();
+        if !snippet.enabled || trigger.is_empty() {
+            continue;
+        }
+        out = replace_case_insensitive(&out, trigger, &snippet.replacement);
+    }
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    let lower_haystack = haystack.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    if lower_needle.is_empty() || !lower_haystack.contains(&lower_needle) {
+        return haystack.to_string();
+    }
+
+    let mut result = String::with_capacity(haystack.len());
+    let mut search_start = 0;
+    while let Some(rel_idx) = lower_haystack[search_start..].find(&lower_needle) {
+        let match_start = search_start + rel_idx;
+        let match_end = match_start + lower_needle.len();
+        // Only slice at valid UTF-8 char boundaries in original string.
+        if haystack.is_char_boundary(match_start) && haystack.is_char_boundary(match_end) {
+            result.push_str(&haystack[search_start..match_start]);
+            result.push_str(replacement);
+            search_start = match_end;
+        } else {
+            return haystack.to_string();
+        }
+    }
+    result.push_str(&haystack[search_start..]);
+    result
+}
+
+fn format_enabled_languages(codes: &[String]) -> String {
+    codes
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(language_code_to_label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn language_code_to_label(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "en-IN" | "en-in" => "Indian English",
+        "hi" => "Hindi",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "ar" => "Arabic",
+        "ru" => "Russian",
+        "it" => "Italian",
+        "nl" => "Dutch",
+        "tr" => "Turkish",
+        "pl" => "Polish",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "bn" => "Bengali",
+        "mr" => "Marathi",
+        "gu" => "Gujarati",
+        "kn" => "Kannada",
+        "ml" => "Malayalam",
+        "pa" => "Punjabi",
+        "ur" => "Urdu",
+        other => other,
+    }
+}

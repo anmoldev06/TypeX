@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+.cargo/config.toml
+
+# Installer build output
+/dist/
+installer/Output/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Secrets / Local State
+.env
+.env.*
+*.log
+state.json
