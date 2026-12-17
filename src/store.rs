@@ -35,8 +35,6 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub trim_silence: bool,
     #[serde(default)]
-    pub mute_media_while_listening: bool,
-    #[serde(default)]
     pub launch_on_startup: bool,
 }
 
@@ -93,7 +91,6 @@ impl Default for Settings {
             cleanup_system_prompt: default_cleanup_system_prompt(),
             input_device: String::new(),
             trim_silence: true,
-            mute_media_while_listening: false,
             launch_on_startup: false,
         }
     }

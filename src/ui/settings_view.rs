@@ -481,13 +481,6 @@ impl SettingsViewState {
                 );
                 toggle_row(
                     ui,
-                    "Mute Media While Listening",
-                    "Temporarily mute system audio during dictation and restore afterwards",
-                    &mut draft.mute_media_while_listening,
-                    &mut save_needed,
-                );
-                toggle_row(
-                    ui,
                     "Start on Windows Boot",
                     "Launch TypeX minimized to system tray when Windows starts",
                     &mut draft.launch_on_startup,

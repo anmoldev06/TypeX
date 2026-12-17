@@ -41,7 +41,7 @@ Press your global hotkey from any app, speak naturally in **English**, **English
   - Customizable **AI Cleanup System Prompt** with one-click **Reset to Default** in the **Rules** tab.
 - **📚 Custom Dictionary & Voice Snippets**: Bias transcription toward domain terms and expand spoken trigger phrases into full templates.
 - **📋 Reliable Auto-Paste & Clipboard Control**: Win32 `SendInput` (`Ctrl+V`) with `AttachThreadInput` focus handling, hotkey modifier release wait, and independent `Copy to Clipboard` / `Restore Clipboard` toggles.
-- **🎛️ Power-User Controls**: Microphone input picker, leading/trailing silence trimming, auto-mute system media while listening, launch on Windows startup (`--minimized`), and JSON Backup & Restore.
+- **🎛️ Power-User Controls**: Microphone input picker, leading/trailing silence trimming, launch on Windows startup (`--minimized`), and JSON Backup & Restore.
 
 ---
 

@@ -54,7 +54,6 @@ struct DictationSession {
     phase: DictationPhase,
     target: Option<TargetWindow>,
     generation: u64,
-    prev_muted: Option<bool>,
 }
 
 impl Default for DictationSession {
@@ -63,7 +62,6 @@ impl Default for DictationSession {
             phase: DictationPhase::Idle,
             target: None,
             generation: 0,
-            prev_muted: None,
         }
     }
 }
@@ -335,11 +333,6 @@ impl DictationEngine {
         };
 
         let settings = self.get_state().settings;
-        let prev_muted = if settings.mute_media_while_listening {
-            sys_win::mute_output_for_dictation()
-        } else {
-            None
-        };
 
         let generation = {
             let mut session = self
@@ -348,14 +341,10 @@ impl DictationEngine {
                 .lock()
                 .map_err(|_| "Dictation session lock poisoned".to_string())?;
             if session.phase != DictationPhase::Idle {
-                if let Some(was_muted) = prev_muted {
-                    sys_win::restore_output_mute(was_muted);
-                }
                 return Err("Dictation is already active".to_string());
             }
             session.phase = DictationPhase::Listening;
             session.target = Some(target);
-            session.prev_muted = prev_muted;
             session.generation = session.generation.wrapping_add(1);
             session.generation
         };
@@ -381,9 +370,6 @@ impl DictationEngine {
             if let Ok(mut session) = self.core.dictation.lock() {
                 session.phase = DictationPhase::Idle;
                 session.target = None;
-                if let Some(was_muted) = session.prev_muted.take() {
-                    sys_win::restore_output_mute(was_muted);
-                }
             }
             self.core
                 .emit_capsule_state(CapsulePhase::Error, Some(err.clone()), None);
@@ -400,7 +386,7 @@ impl DictationEngine {
     }
 
     pub fn stop_dictation(&self) {
-        let (target, generation, prev_muted) = {
+        let (target, generation) = {
             let Ok(mut session) = self.core.dictation.lock() else {
                 return;
             };
@@ -408,15 +394,8 @@ impl DictationEngine {
                 return;
             }
             session.phase = DictationPhase::Processing;
-            (
-                session.target.clone(),
-                session.generation,
-                session.prev_muted.take(),
-            )
+            (session.target.clone(), session.generation)
         };
-        if let Some(was_muted) = prev_muted {
-            sys_win::restore_output_mute(was_muted);
-        }
 
         let trim_silence = self.get_state().settings.trim_silence;
         let core = Arc::clone(&self.core);
@@ -606,9 +585,6 @@ impl DictationEngine {
             session.phase = DictationPhase::Idle;
             session.target = None;
             session.generation = session.generation.wrapping_add(1);
-            if let Some(was_muted) = session.prev_muted.take() {
-                sys_win::restore_output_mute(was_muted);
-            }
         }
         self.core
             .emit_capsule_state(CapsulePhase::Idle, None, None);

@@ -1,18 +1,13 @@
 use std::path::PathBuf;
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH,
-};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -45,53 +40,6 @@ pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<Single
             return None;
         }
         Some(SingleInstanceGuard(handle))
-    }
-}
-
-/// Mutes the default Windows audio output endpoint while recording, returning the previous mute state.
-pub fn mute_output_for_dictation() -> Option<bool> {
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let res = (|| -> Option<bool> {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-                .ok()?;
-            let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-            let was_muted = vol.GetMute().ok()?.as_bool();
-            if !was_muted {
-                let _ = vol.SetMute(true, &GUID::zeroed());
-            }
-            Some(was_muted)
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
-        res
-    }
-}
-
-/// Restores the default Windows audio output mute state after recording.
-pub fn restore_output_mute(was_muted: bool) {
-    if was_muted {
-        return;
-    }
-    unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let _ = (|| -> Option<()> {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-                .ok()?;
-            let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-            let _ = vol.SetMute(false, &GUID::zeroed());
-            Some(())
-        })();
-        if com_ok {
-            CoUninitialize();
-        }
     }
 }
 
