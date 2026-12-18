@@ -73,9 +73,18 @@ struct EngineCore {
     dictation: Mutex<DictationSession>,
     event_tx: UnboundedSender<EngineEvent>,
     capsule: Mutex<Option<crate::win_capsule::WinCapsuleHandle>>,
+    repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl EngineCore {
+    fn notify_ui(&self) {
+        if let Ok(guard) = self.repaint_cb.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
     fn emit_capsule_state(
         &self,
         phase: CapsulePhase,
@@ -92,6 +101,7 @@ impl EngineCore {
             message,
             app_name,
         });
+        self.notify_ui();
     }
 
     fn schedule_idle_reset(self: &Arc<Self>, generation: u64, delay_ms: u64) {
@@ -135,6 +145,7 @@ impl DictationEngine {
             dictation: Mutex::new(DictationSession::default()),
             event_tx,
             capsule: Mutex::new(None),
+            repaint_cb: Mutex::new(None),
         });
 
         Ok(Self {
@@ -147,6 +158,12 @@ impl DictationEngine {
     pub fn set_capsule(&self, cap: crate::win_capsule::WinCapsuleHandle) {
         if let Ok(mut guard) = self.core.capsule.lock() {
             *guard = Some(cap);
+        }
+    }
+
+    pub fn set_repaint_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.core.repaint_cb.lock() {
+            *guard = Some(Box::new(cb));
         }
     }
 
@@ -349,7 +366,6 @@ impl DictationEngine {
             session.generation
         };
 
-        let tx = self.core.event_tx.clone();
         let cap_opt = self
             .core
             .capsule
@@ -365,7 +381,6 @@ impl DictationEngine {
             if let Some(cap) = &cap_opt {
                 cap.set_level(level);
             }
-            let _ = tx.send(EngineEvent::Level(level));
         }) {
             if let Ok(mut session) = self.core.dictation.lock() {
                 session.phase = DictationPhase::Idle;
@@ -574,6 +589,7 @@ impl DictationEngine {
             }
 
             let _ = core.event_tx.send(EngineEvent::HistoryAdded(entry));
+            core.notify_ui();
             core.emit_capsule_state(CapsulePhase::Done, None, app_name_opt);
             core.schedule_idle_reset(generation, 1200);
         });
@@ -652,6 +668,7 @@ impl DictationEngine {
             .await;
 
             let _ = core.event_tx.send(EngineEvent::RerunCleanup(res));
+            core.notify_ui();
         });
     }
 
@@ -660,6 +677,7 @@ impl DictationEngine {
         self.runtime.spawn(async move {
             let res = groq::test_connection(&core.http, &api_key).await;
             let _ = core.event_tx.send(EngineEvent::TestConnection(res));
+            core.notify_ui();
         });
     }
 

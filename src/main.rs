@@ -5,7 +5,6 @@ mod ui;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use eframe::egui::{self, ColorImage, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
 use global_hotkey::hotkey::HotKey;
@@ -110,6 +109,8 @@ impl TypeXApp {
         let engine = Arc::new(DictationEngine::new().expect("Failed to initialize DictationEngine"));
         let capsule = WinCapsuleHandle::spawn(Arc::clone(&engine));
         engine.set_capsule(capsule.clone());
+        let repaint_ctx = cc.egui_ctx.clone();
+        engine.set_repaint_callback(move || repaint_ctx.request_repaint());
 
         let state = engine.get_state();
 
@@ -499,8 +500,6 @@ impl eframe::App for TypeXApp {
                     }
                 }
             });
-
-        ctx.request_repaint_after(Duration::from_millis(if is_listening { 100 } else { 500 }));
     }
 }
 
