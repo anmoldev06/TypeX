@@ -128,8 +128,12 @@ pub struct DictationEngine {
 
 impl DictationEngine {
     pub fn new() -> Result<Self, String> {
-        let runtime =
-            Runtime::new().map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("typex-worker")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to create Tokio runtime: {e}"))?;
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
             .build()

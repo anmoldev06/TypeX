@@ -3,7 +3,7 @@
 mod theme;
 mod ui;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, ColorImage, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
@@ -97,6 +97,8 @@ struct TypeXApp {
     registered_hotkey: Option<HotKey>,
     registered_hotkey_id: Arc<AtomicU32>,
     _tray: Option<TrayState>,
+    hidden_to_tray: Arc<AtomicBool>,
+    cached_state: typex::store::AppStatePayload,
     icon_applied: bool,
     quitting: bool,
 }
@@ -153,14 +155,19 @@ impl TypeXApp {
             }
         }));
 
+        let hidden_to_tray = Arc::new(AtomicBool::new(
+            std::env::args().any(|a| a == "--minimized"),
+        ));
         let tray = setup_tray();
         if let Some(t) = &tray {
             let open_id = t.open_id.clone();
             let quit_id = t.quit_id.clone();
             let menu_engine = Arc::clone(&engine);
             let menu_ctx = cc.egui_ctx.clone();
+            let menu_hidden = Arc::clone(&hidden_to_tray);
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 if event.id == open_id {
+                    menu_hidden.store(false, Ordering::Relaxed);
                     typex::paste::restore_window_by_title("TypeX");
                     menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     menu_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -172,6 +179,7 @@ impl TypeXApp {
             }));
 
             let tray_ctx = cc.egui_ctx.clone();
+            let tray_hidden = Arc::clone(&hidden_to_tray);
             TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
                 if matches!(
                     ev,
@@ -183,6 +191,7 @@ impl TypeXApp {
                         ..
                     }
                 ) {
+                    tray_hidden.store(false, Ordering::Relaxed);
                     typex::paste::restore_window_by_title("TypeX");
                     tray_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     tray_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -207,6 +216,8 @@ impl TypeXApp {
             registered_hotkey,
             registered_hotkey_id,
             _tray: tray,
+            hidden_to_tray,
+            cached_state: state,
             icon_applied: false,
             quitting: false,
         }
@@ -228,7 +239,8 @@ impl TypeXApp {
         }
     }
 
-    fn poll_engine_events(&mut self) {
+    fn poll_engine_events(&mut self) -> bool {
+        let mut dirty = false;
         while let Some(ev) = self.engine.try_recv_event() {
             match ev {
                 EngineEvent::Level(_) => {}
@@ -238,11 +250,13 @@ impl TypeXApp {
                             self.text_view.status_msg = Some((msg, true));
                         }
                     }
+                    dirty = true;
                 }
                 EngineEvent::HistoryAdded(entry) => {
                     self.text_view.scratchpad = entry.cleaned_text;
                     self.text_view.last_target_app = entry.target_app;
                     self.text_view.status_msg = None;
+                    dirty = true;
                 }
                 EngineEvent::RerunCleanup(res) => {
                     self.text_view.is_rerunning = false;
@@ -273,6 +287,7 @@ impl TypeXApp {
                 }
             }
         }
+        dirty
     }
 }
 
@@ -283,13 +298,28 @@ impl eframe::App for TypeXApp {
             self.icon_applied = true;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            self.hidden_to_tray.store(true, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            typex::sys_win::trim_working_set();
+            return;
         }
 
-        self.poll_engine_events();
+        let events_dirty = self.poll_engine_events();
 
-        let state = self.engine.get_state();
+        if self.hidden_to_tray.load(Ordering::Relaxed) {
+            if events_dirty {
+                self.cached_state = self.engine.get_state();
+                typex::sys_win::trim_working_set();
+            }
+            return;
+        }
+
+        let had_input = ctx.input(|i| i.pointer.any_released() || !i.events.is_empty());
+        if events_dirty || had_input {
+            self.cached_state = self.engine.get_state();
+        }
+        let state = &self.cached_state;
         let is_listening = self.engine.is_listening();
 
         egui::SidePanel::left("typex_sidebar")
@@ -462,6 +492,7 @@ impl eframe::App for TypeXApp {
                 }
             });
 
+        let mut hotkey_to_update: Option<String> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -496,10 +527,13 @@ impl eframe::App for TypeXApp {
                 NavTab::Settings => {
                     let act = self.settings_view.show(ui, &self.engine, &state.settings);
                     if let Some(new_hk) = act.hotkey_updated {
-                        self.update_global_hotkey(&new_hk);
+                        hotkey_to_update = Some(new_hk);
                     }
                 }
             });
+        if let Some(new_hk) = hotkey_to_update {
+            self.update_global_hotkey(&new_hk);
+        }
     }
 }
 
