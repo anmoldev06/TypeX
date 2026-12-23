@@ -1,6 +1,6 @@
 [package]
 name = "typex"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 [dependencies]
@@ -17,6 +17,7 @@ cpal = "0.15"
 hound = "3.5"
 dirs = "5"
 chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Security", "Win32_UI_Controls_Dialogs"] }
 
 

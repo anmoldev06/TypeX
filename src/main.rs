@@ -23,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use typex::engine::{DictationEngine, EngineEvent};
 use typex::sys_win::{
-    self, WM_APP_RELOAD_STATE, WM_APP_SHOW_UI, WM_APP_START_DICTATION, WM_APP_STOP_DICTATION,
+    self, WM_APP_QUIT_FOR_UPDATE, WM_APP_RELOAD_STATE, WM_APP_SHOW_UI, WM_APP_START_DICTATION,
+    WM_APP_STOP_DICTATION,
 };
 use typex::win_capsule::WinCapsuleHandle;
 
@@ -183,6 +184,16 @@ unsafe extern "system" fn tray_host_wnd_proc(
                 let host = &*ptr;
                 host.engine.stop_dictation();
             }
+            LRESULT(0)
+        }
+        WM_APP_QUIT_FOR_UPDATE => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const TrayHostCtx;
+            if !ptr.is_null() {
+                let host = &*ptr;
+                host.engine.cancel_dictation();
+            }
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -356,6 +367,9 @@ impl TypeXUiApp {
             text_view.last_target_app = latest.target_app.clone();
         }
         let logo_tex = load_logo_texture(&cc.egui_ctx);
+        if state.settings.auto_check_updates || state.settings.auto_update_on_launch {
+            engine.check_for_update_after_delay(2);
+        }
 
         Self {
             engine,
@@ -395,6 +409,57 @@ impl TypeXUiApp {
                         }
                         Err(e) => self.settings_view.status_msg = Some((e, true)),
                     }
+                }
+                EngineEvent::UpdateCheck(res) => {
+                    self.settings_view.checking_update = false;
+                    self.settings_view.update_checked_once = true;
+                    match res {
+                        Ok(Some(info)) => {
+                            let should_auto_update = self.cached_state.settings.auto_update_on_launch
+                                && !self.settings_view.updating
+                                && !self.settings_view.auto_update_triggered;
+                            if should_auto_update {
+                                self.settings_view.auto_update_triggered = true;
+                                self.settings_view.updating = true;
+                                self.settings_view.update_downloaded = 0;
+                                self.settings_view.update_total = info.asset_size;
+                                self.settings_view.update_status = Some((
+                                    format!("Auto-updating to v{}...", info.version),
+                                    false,
+                                ));
+                                self.engine.download_and_install_update(info.clone());
+                            } else {
+                                self.settings_view.update_status = Some((
+                                    format!("Update v{} is available.", info.version),
+                                    false,
+                                ));
+                            }
+                            self.settings_view.available_update = Some(info);
+                        }
+                        Ok(None) => {
+                            self.settings_view.available_update = None;
+                            self.settings_view.update_status =
+                                Some(("You're up to date.".into(), false));
+                        }
+                        Err(e) => {
+                            self.settings_view.update_status = Some((e, true));
+                        }
+                    }
+                }
+                EngineEvent::UpdateProgress { downloaded, total } => {
+                    self.settings_view.update_downloaded = downloaded;
+                    self.settings_view.update_total = total;
+                }
+                EngineEvent::UpdateReady(_) => {
+                    self.settings_view.updating = false;
+                    self.settings_view.update_status =
+                        Some(("Installing update and restarting TypeX...".into(), false));
+                    sys_win::post_to_tray_host(WM_APP_QUIT_FOR_UPDATE);
+                    std::process::exit(0);
+                }
+                EngineEvent::UpdateError(err) => {
+                    self.settings_view.updating = false;
+                    self.settings_view.update_status = Some((err, true));
                 }
                 _ => {}
             }
@@ -445,13 +510,32 @@ impl eframe::App for TypeXUiApp {
                             .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        theme::pill_badge(
-                            ui,
-                            "v0.1",
-                            theme::BG_CARD,
-                            theme::MUTED,
-                            theme::HAIRLINE,
-                        );
+                        if let Some(info) = &self.settings_view.available_update {
+                            let badge = egui::Button::new(
+                                egui::RichText::new(format!("↑ v{}", info.version))
+                                    .color(theme::ON_PRIMARY)
+                                    .size(11.0)
+                                    .strong(),
+                            )
+                            .fill(theme::PRIMARY)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(99.0));
+                            if ui
+                                .add(badge)
+                                .on_hover_text("Update available — click to open Settings")
+                                .clicked()
+                            {
+                                self.active_tab = NavTab::Settings;
+                            }
+                        } else {
+                            theme::pill_badge(
+                                ui,
+                                &format!("v{}", typex::updater::CURRENT_VERSION),
+                                theme::BG_CARD,
+                                theme::MUTED,
+                                theme::HAIRLINE,
+                            );
+                        }
                     });
                 });
 

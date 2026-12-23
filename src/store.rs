@@ -36,6 +36,10 @@ pub struct Settings {
     pub trim_silence: bool,
     #[serde(default)]
     pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_update_on_launch: bool,
 }
 
 fn default_whisper_model() -> String {
@@ -92,6 +96,8 @@ impl Default for Settings {
             input_device: String::new(),
             trim_silence: true,
             launch_on_startup: false,
+            auto_check_updates: true,
+            auto_update_on_launch: false,
         }
     }
 }
@@ -154,9 +160,15 @@ pub struct HistoryEntry {
     pub llm_model: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStatePayload {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
@@ -171,23 +183,51 @@ pub struct AppStatePayload {
     pub history: Vec<HistoryEntry>,
 }
 
+impl Default for AppStatePayload {
+    fn default() -> Self {
+        Self {
+            schema_version: default_schema_version(),
+            settings: Settings::default(),
+            dictionary: Vec::new(),
+            snippets: Vec::new(),
+            global_rules: GlobalRules::default(),
+            app_rules: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
 pub struct AppStore {
     pub data: Mutex<AppStatePayload>,
     path: PathBuf,
 }
 
 impl AppStore {
-    pub fn load() -> Self {
+    pub fn default_state_path() -> PathBuf {
         let base = dirs::config_dir()
             .or_else(dirs::data_local_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let dir = base.join("TypeX");
-        let path = dir.join("state.json");
+        base.join("TypeX").join("state.json")
+    }
 
+    pub fn load() -> Self {
+        Self::load_from_path(Self::default_state_path())
+    }
+
+    pub fn load_from_path(path: PathBuf) -> Self {
         let payload = if path.exists() {
             match fs::read_to_string(&path) {
-                Ok(raw) => serde_json::from_str::<AppStatePayload>(&raw).unwrap_or_default(),
-                Err(_) => AppStatePayload::default(),
+                Ok(raw) => match serde_json::from_str::<AppStatePayload>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        backup_corrupt_file(&path);
+                        AppStatePayload::default()
+                    }
+                },
+                Err(_) => {
+                    backup_corrupt_file(&path);
+                    AppStatePayload::default()
+                }
             }
         } else {
             AppStatePayload::default()
@@ -197,6 +237,24 @@ impl AppStore {
             data: Mutex::new(payload),
             path,
         }
+    }
+
+    pub fn state_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn backup_before_update(&self) -> Result<Option<PathBuf>, String> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let bak_path = self.path.with_extension("json.pre-update.bak");
+        let prev_bak_path = self.path.with_extension("json.pre-update.prev.bak");
+        if bak_path.exists() {
+            let _ = fs::copy(&bak_path, &prev_bak_path);
+        }
+        fs::copy(&self.path, &bak_path)
+            .map_err(|e| format!("Failed to back up state before update: {e}"))?;
+        Ok(Some(bak_path))
     }
 
     pub fn save_payload(&self, payload: &AppStatePayload) -> Result<(), String> {
@@ -238,5 +296,75 @@ impl AppStore {
             .map_err(|_| "Store lock poisoned".to_string())?;
         *data = parsed.clone();
         Ok(parsed)
+    }
+}
+
+fn backup_corrupt_file(path: &std::path::Path) {
+    let ts = chrono::Utc::now().timestamp();
+    let backup = path.with_extension(format!("json.corrupt.{ts}.bak"));
+    let _ = fs::copy(path, backup);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_state_is_backed_up_before_defaulting() {
+        let dir = std::env::temp_dir().join(format!(
+            "typex_store_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        fs::write(&path, "{ invalid json !!!").unwrap();
+
+        let store = AppStore::load_from_path(path.clone());
+        let data = store.data.lock().unwrap();
+        assert_eq!(data.schema_version, 1);
+        drop(data);
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let bak_content = fs::read_to_string(backups[0].path()).unwrap();
+        assert_eq!(bak_content, "{ invalid json !!!");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_before_update_creates_and_rotates_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "typex_update_bak_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let store = AppStore::load_from_path(path.clone());
+
+        let mut p = AppStatePayload::default();
+        p.dictionary.push("first".to_string());
+        store.save_payload(&p).unwrap();
+        let b1 = store.backup_before_update().unwrap().unwrap();
+        assert!(b1.exists());
+        assert!(fs::read_to_string(&b1).unwrap().contains("first"));
+
+        p.dictionary.push("second".to_string());
+        store.save_payload(&p).unwrap();
+        let b2 = store.backup_before_update().unwrap().unwrap();
+        assert!(fs::read_to_string(&b2).unwrap().contains("second"));
+        let prev = path.with_extension("json.pre-update.prev.bak");
+        assert!(prev.exists());
+        assert!(fs::read_to_string(&prev).unwrap().contains("first"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

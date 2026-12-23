@@ -29,6 +29,7 @@ pub const WM_APP_SHOW_UI: u32 = WM_APP + 10;
 pub const WM_APP_RELOAD_STATE: u32 = WM_APP + 11;
 pub const WM_APP_START_DICTATION: u32 = WM_APP + 12;
 pub const WM_APP_STOP_DICTATION: u32 = WM_APP + 13;
+pub const WM_APP_QUIT_FOR_UPDATE: u32 = WM_APP + 14;
 
 pub fn post_to_tray_host(msg: u32) -> bool {
     let title: Vec<u16> = "TypeX_TrayHost\0".encode_utf16().collect();

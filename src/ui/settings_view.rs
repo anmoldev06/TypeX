@@ -39,6 +39,14 @@ pub struct SettingsViewState {
     pub input_devices: Option<Vec<String>>,
     pub recording_hotkey: bool,
     pub status_msg: Option<(String, bool)>,
+    pub checking_update: bool,
+    pub updating: bool,
+    pub update_checked_once: bool,
+    pub auto_update_triggered: bool,
+    pub available_update: Option<typex::updater::UpdateInfo>,
+    pub update_status: Option<(String, bool)>,
+    pub update_downloaded: u64,
+    pub update_total: u64,
 }
 
 impl Default for SettingsViewState {
@@ -51,6 +59,14 @@ impl Default for SettingsViewState {
             input_devices: None,
             recording_hotkey: false,
             status_msg: None,
+            checking_update: false,
+            updating: false,
+            update_checked_once: false,
+            auto_update_triggered: false,
+            available_update: None,
+            update_status: None,
+            update_downloaded: 0,
+            update_total: 0,
         }
     }
 }
@@ -603,6 +619,146 @@ impl SettingsViewState {
                         }
                     }
                 });
+            });
+
+            ui.add_space(12.0);
+
+            // 6. Updates
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Updates")
+                            .color(theme::INK)
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::pill_badge(
+                            ui,
+                            &format!("Current: v{}", typex::updater::CURRENT_VERSION),
+                            theme::BG_SOFT,
+                            theme::MUTED,
+                            theme::HAIRLINE,
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+
+                toggle_row(
+                    ui,
+                    "Auto-check on Open",
+                    "Check GitHub Releases once when this window opens (0% background CPU)",
+                    &mut draft.auto_check_updates,
+                    &mut save_needed,
+                );
+                toggle_row(
+                    ui,
+                    "Auto-update on app launch",
+                    "Automatically download, verify, and install updates when TypeX opens",
+                    &mut draft.auto_update_on_launch,
+                    &mut save_needed,
+                );
+
+                if let Some((msg, is_err)) = &self.update_status {
+                    let color = if *is_err { theme::ROSE } else { theme::EMERALD };
+                    ui.label(egui::RichText::new(msg).color(color).size(12.5));
+                    ui.add_space(6.0);
+                }
+
+                if let Some(info) = &self.available_update {
+                    if !info.release_notes.is_empty() {
+                        theme::soft_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(format!("Release Notes ({})", info.tag))
+                                    .color(theme::INK)
+                                    .size(12.0)
+                                    .strong(),
+                            );
+                            ui.add_space(2.0);
+                            let notes: String = info.release_notes.chars().take(420).collect();
+                            ui.label(egui::RichText::new(notes).color(theme::BODY).size(12.0));
+                        });
+                        ui.add_space(8.0);
+                    }
+                }
+
+                if self.updating {
+                    let frac = if self.update_total > 0 {
+                        (self.update_downloaded as f32 / self.update_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dl_mb = self.update_downloaded as f64 / (1024.0 * 1024.0);
+                    let total_mb = self.update_total as f64 / (1024.0 * 1024.0);
+                    let label = if self.update_total > 0 {
+                        format!("{dl_mb:.1} / {total_mb:.1} MB ({:.0}%)", frac * 100.0)
+                    } else {
+                        format!("Downloading... {dl_mb:.1} MB")
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(theme::PRIMARY)
+                            .text(egui::RichText::new(label).color(theme::INK).size(11.5)),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                let mut start_install: Option<typex::updater::UpdateInfo> = None;
+                let releases_url = self
+                    .available_update
+                    .as_ref()
+                    .map(|u| u.html_url.clone())
+                    .unwrap_or_else(|| typex::updater::RELEASES_PAGE_URL.to_string());
+
+                ui.horizontal(|ui| {
+                    let check_label = if self.checking_update {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.checking_update && !self.updating,
+                            theme::secondary_button(check_label),
+                        )
+                        .clicked()
+                    {
+                        self.checking_update = true;
+                        self.update_status = Some(("Checking GitHub Releases...".into(), false));
+                        engine.check_for_update();
+                    }
+
+                    if let Some(info) = &self.available_update {
+                        let btn_label = if self.updating {
+                            "Updating...".to_string()
+                        } else {
+                            format!("Download & Install v{}", info.version)
+                        };
+                        if ui
+                            .add_enabled(!self.updating, theme::primary_button(&btn_label))
+                            .clicked()
+                        {
+                            start_install = Some(info.clone());
+                        }
+                    }
+
+                    if ui.add(theme::secondary_button("Releases Page")).clicked() {
+                        typex::updater::open_url_in_browser(&releases_url);
+                    }
+                });
+
+                if let Some(info) = start_install {
+                    self.updating = true;
+                    self.update_downloaded = 0;
+                    self.update_total = info.asset_size;
+                    self.update_status = Some((
+                        "Backing up state.json and downloading installer...".into(),
+                        false,
+                    ));
+                    engine.download_and_install_update(info);
+                }
             });
         });
 

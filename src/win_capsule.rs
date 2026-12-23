@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint,
     FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    SetWindowRgn, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -330,6 +330,32 @@ fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+fn truncate_for_capsule(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim().replace(['\r', '\n'], " ");
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+unsafe fn draw_capsule_text(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    text: &str,
+    rect: &mut RECT,
+    max_chars: usize,
+) {
+    let safe = truncate_for_capsule(text, max_chars);
+    if safe.is_empty() {
+        return;
+    }
+    // Null-terminate and avoid DT_END_ELLIPSIS so USER32!DrawTextW never writes past the slice.
+    let mut wide: Vec<u16> = safe.encode_utf16().chain(std::iter::once(0)).collect();
+    DrawTextW(hdc, &mut wide, rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
 unsafe fn paint_capsule(hdc: windows::Win32::Graphics::Gdi::HDC, ctx: &WindowCtx) {
     let mem_dc = CreateCompatibleDC(hdc);
     let mem_bmp = CreateCompatibleBitmap(hdc, CAPSULE_W, CAPSULE_H);
@@ -432,35 +458,23 @@ unsafe fn paint_capsule(hdc: windows::Win32::Graphics::Gdi::HDC, ctx: &WindowCtx
 
     let old_font = SelectObject(mem_dc, HGDIOBJ(title_font.0));
     SetTextColor(mem_dc, rgb(0xff, 0xff, 0xff));
-    let mut title_w: Vec<u16> = title_str.encode_utf16().collect();
     let mut title_rc = RECT {
         left: 34,
         top: 9,
         right: 152,
         bottom: 28,
     };
-    DrawTextW(
-        mem_dc,
-        &mut title_w,
-        &mut title_rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
+    draw_capsule_text(mem_dc, title_str, &mut title_rc, 16);
 
     SelectObject(mem_dc, HGDIOBJ(sub_font.0));
     SetTextColor(mem_dc, rgb(0x88, 0x88, 0x88));
-    let mut sub_w: Vec<u16> = sub_str.encode_utf16().collect();
     let mut sub_rc = RECT {
         left: 34,
         top: 27,
         right: 152,
         bottom: 45,
     };
-    DrawTextW(
-        mem_dc,
-        &mut sub_w,
-        &mut sub_rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
+    draw_capsule_text(mem_dc, &sub_str, &mut sub_rc, 22);
 
     // 10 animated waveform bars
     let bar_color = match phase {

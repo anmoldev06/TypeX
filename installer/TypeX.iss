@@ -1,5 +1,8 @@
 #define MyAppName "TypeX"
-#define MyAppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.1.1"
+#endif
+#define MyAppVersion AppVersion
 #define MyAppPublisher "anmoldev06"
 #define MyAppURL "https://github.com/anmoldev06/TypeX"
 #define MyAppExeName "typex.exe"
@@ -28,6 +31,7 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
 CloseApplications=yes
+AppMutex=Local\TypeX_SingleInstance_Mutex_v1
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 

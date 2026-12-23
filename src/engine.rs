@@ -3,6 +3,7 @@ use crate::groq;
 use crate::paste::{self, TargetWindow};
 use crate::store::{AppRule, AppStatePayload, AppStore, GlobalRules, HistoryEntry, Settings, Snippet};
 use crate::sys_win;
+use crate::updater::{self, UpdateInfo};
 use chrono::Utc;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use reqwest::Client;
@@ -41,6 +42,13 @@ pub enum EngineEvent {
     HistoryAdded(HistoryEntry),
     RerunCleanup(Result<String, String>),
     TestConnection(Result<Vec<String>, String>),
+    UpdateCheck(Result<Option<UpdateInfo>, String>),
+    UpdateProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateReady(std::path::PathBuf),
+    UpdateError(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,6 +702,62 @@ impl DictationEngine {
         self.runtime.spawn(async move {
             let res = groq::test_connection(&core.http, &api_key).await;
             let _ = core.event_tx.send(EngineEvent::TestConnection(res));
+            core.notify_ui();
+        });
+    }
+
+    pub fn check_for_update(&self) {
+        self.check_for_update_after_delay(0);
+    }
+
+    pub fn check_for_update_after_delay(&self, delay_secs: u64) {
+        let core = Arc::clone(&self.core);
+        self.runtime.spawn(async move {
+            if delay_secs > 0 {
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            }
+            let res = updater::check_latest_release(&core.http).await;
+            let _ = core.event_tx.send(EngineEvent::UpdateCheck(res));
+            core.notify_ui();
+        });
+    }
+
+    pub fn download_and_install_update(&self, info: UpdateInfo) {
+        let core = Arc::clone(&self.core);
+        self.runtime.spawn(async move {
+            if let Err(err) = core.store.backup_before_update() {
+                let _ = core.event_tx.send(EngineEvent::UpdateError(err));
+                core.notify_ui();
+                return;
+            }
+
+            let tx = core.event_tx.clone();
+            let last_pct = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let res = updater::download_installer(&core.http, &info, |downloaded, total| {
+                let bucket = if total > 0 {
+                    (downloaded.saturating_mul(100)) / total
+                } else {
+                    downloaded / (256 * 1024)
+                };
+                if last_pct.swap(bucket, Ordering::Relaxed) != bucket {
+                    let _ = tx.send(EngineEvent::UpdateProgress { downloaded, total });
+                    core.notify_ui();
+                }
+            })
+            .await;
+
+            match res {
+                Ok(installer_path) => {
+                    if let Err(err) = updater::launch_installer_script(&installer_path) {
+                        let _ = core.event_tx.send(EngineEvent::UpdateError(err));
+                    } else {
+                        let _ = core.event_tx.send(EngineEvent::UpdateReady(installer_path));
+                    }
+                }
+                Err(err) => {
+                    let _ = core.event_tx.send(EngineEvent::UpdateError(err));
+                }
+            }
             core.notify_ui();
         });
     }
