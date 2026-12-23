@@ -3,7 +3,8 @@
 mod theme;
 mod ui;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{self, ColorImage, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
@@ -11,8 +12,19 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW,
+    GWLP_USERDATA, MSG, WM_CREATE, WNDCLASSW,
+};
 
 use typex::engine::{DictationEngine, EngineEvent};
+use typex::sys_win::{
+    self, WM_APP_RELOAD_STATE, WM_APP_SHOW_UI, WM_APP_START_DICTATION, WM_APP_STOP_DICTATION,
+};
 use typex::win_capsule::WinCapsuleHandle;
 
 use ui::dictionary_view::DictionaryViewState;
@@ -83,9 +95,240 @@ fn setup_tray() -> Option<TrayState> {
     })
 }
 
-struct TypeXApp {
+fn spawn_or_focus_ui() {
+    let title: Vec<u16> = "TypeX\0".encode_utf16().collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                typex::paste::restore_window_by_title("TypeX");
+                return;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--ui").spawn();
+    }
+}
+
+fn notify_ui_window_reload() {
+    let title: Vec<u16> = "TypeX\0".encode_utf16().collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, WM_APP_RELOAD_STATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct TrayHostCtx {
     engine: Arc<DictationEngine>,
-    _capsule: WinCapsuleHandle,
+    hotkey_manager: Option<GlobalHotKeyManager>,
+    registered_hotkey: std::sync::Mutex<Option<HotKey>>,
+    registered_hotkey_id: Arc<AtomicU32>,
+}
+
+unsafe extern "system" fn tray_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            LRESULT(0)
+        }
+        WM_APP_SHOW_UI => {
+            spawn_or_focus_ui();
+            LRESULT(0)
+        }
+        WM_APP_RELOAD_STATE => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const TrayHostCtx;
+            if !ptr.is_null() {
+                let host = &*ptr;
+                let settings = host.engine.reload_from_disk();
+                if let Some(mgr) = &host.hotkey_manager {
+                    if let Ok(mut rk) = host.registered_hotkey.lock() {
+                        if let Some(old) = rk.take() {
+                            let _ = mgr.unregister(old);
+                        }
+                        host.registered_hotkey_id.store(0, Ordering::Relaxed);
+                        if let Ok(new_hk) = DictationEngine::parse_hotkey(&settings.hotkey) {
+                            if mgr.register(new_hk).is_ok() {
+                                host.registered_hotkey_id.store(new_hk.id(), Ordering::Relaxed);
+                                *rk = Some(new_hk);
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_START_DICTATION => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const TrayHostCtx;
+            if !ptr.is_null() {
+                let host = &*ptr;
+                let _ = host.engine.start_dictation();
+            }
+            LRESULT(0)
+        }
+        WM_APP_STOP_DICTATION => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *const TrayHostCtx;
+            if !ptr.is_null() {
+                let host = &*ptr;
+                host.engine.stop_dictation();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn run_tray_host(start_minimized: bool) {
+    let Some(_instance_guard) = sys_win::acquire_single_instance_or_focus(!start_minimized) else {
+        return;
+    };
+
+    let engine = Arc::new(DictationEngine::new().expect("Failed to initialize DictationEngine"));
+    let capsule = WinCapsuleHandle::spawn(Arc::clone(&engine));
+    engine.set_capsule(capsule);
+
+    // Notify open --ui window whenever a background dictation completes
+    let ui_notify_engine = Arc::clone(&engine);
+    engine.set_repaint_callback(move || {
+        while let Some(ev) = ui_notify_engine.try_recv_event() {
+            if matches!(ev, EngineEvent::HistoryAdded(_)) {
+                notify_ui_window_reload();
+                sys_win::trim_working_set();
+            }
+        }
+    });
+
+    let state = engine.get_state();
+    let hotkey_manager = GlobalHotKeyManager::new().ok();
+    let mut initial_hk = None;
+    let registered_hotkey_id = Arc::new(AtomicU32::new(0));
+    if let Some(mgr) = &hotkey_manager {
+        if let Ok(hk) = DictationEngine::parse_hotkey(&state.settings.hotkey) {
+            if mgr.register(hk).is_ok() {
+                registered_hotkey_id.store(hk.id(), Ordering::Relaxed);
+                initial_hk = Some(hk);
+            }
+        }
+    }
+
+    let hk_engine = Arc::clone(&engine);
+    let hk_id_ref = Arc::clone(&registered_hotkey_id);
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        let active_id = hk_id_ref.load(Ordering::Relaxed);
+        if active_id != 0 && event.id() == active_id {
+            let mode = hk_engine.get_state().settings.hotkey_mode;
+            if mode == "push_to_talk" {
+                match event.state {
+                    HotKeyState::Pressed => {
+                        if !hk_engine.is_listening() {
+                            let _ = hk_engine.start_dictation();
+                        }
+                    }
+                    HotKeyState::Released => {
+                        if hk_engine.is_listening() {
+                            hk_engine.stop_dictation();
+                        }
+                    }
+                }
+            } else if event.state == HotKeyState::Pressed {
+                hk_engine.toggle_dictation();
+            }
+        }
+    }));
+
+    let tray = setup_tray();
+    if let Some(t) = &tray {
+        let open_id = t.open_id.clone();
+        let quit_id = t.quit_id.clone();
+        let menu_engine = Arc::clone(&engine);
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == open_id {
+                sys_win::post_to_tray_host(WM_APP_SHOW_UI);
+            } else if event.id == quit_id {
+                menu_engine.cancel_dictation();
+                unsafe { PostQuitMessage(0) };
+                std::process::exit(0);
+            }
+        }));
+
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                sys_win::post_to_tray_host(WM_APP_SHOW_UI);
+            }
+        }));
+    }
+
+    let host_ctx = Box::new(TrayHostCtx {
+        engine,
+        hotkey_manager,
+        registered_hotkey: std::sync::Mutex::new(initial_hk),
+        registered_hotkey_id,
+    });
+    let host_ptr = Box::into_raw(host_ctx);
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class_name: Vec<u16> = "TypeXTrayHostClass\0".encode_utf16().collect();
+        let title: Vec<u16> = "TypeX_TrayHost\0".encode_utf16().collect();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_host_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let _hwnd = CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinst,
+            Some(host_ptr.cast::<c_void>()),
+        );
+    }
+
+    if !start_minimized {
+        spawn_or_focus_ui();
+    }
+    sys_win::trim_working_set();
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+struct TypeXUiApp {
+    engine: Arc<DictationEngine>,
     active_tab: NavTab,
     logo_tex: Option<TextureHandle>,
     text_view: TextViewState,
@@ -93,182 +336,52 @@ struct TypeXApp {
     dictionary_view: DictionaryViewState,
     rules_view: RulesViewState,
     settings_view: SettingsViewState,
-    hotkey_manager: Option<GlobalHotKeyManager>,
-    registered_hotkey: Option<HotKey>,
-    registered_hotkey_id: Arc<AtomicU32>,
-    _tray: Option<TrayState>,
-    hidden_to_tray: Arc<AtomicBool>,
     cached_state: typex::store::AppStatePayload,
     icon_applied: bool,
-    quitting: bool,
 }
 
-impl TypeXApp {
+impl TypeXUiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
         theme::apply_theme(&cc.egui_ctx);
 
         let engine = Arc::new(DictationEngine::new().expect("Failed to initialize DictationEngine"));
-        let capsule = WinCapsuleHandle::spawn(Arc::clone(&engine));
-        engine.set_capsule(capsule.clone());
         let repaint_ctx = cc.egui_ctx.clone();
         engine.set_repaint_callback(move || repaint_ctx.request_repaint());
 
         let state = engine.get_state();
-
-        let hotkey_manager = GlobalHotKeyManager::new().ok();
-        let mut registered_hotkey = None;
-        let registered_hotkey_id = Arc::new(AtomicU32::new(0));
-        if let Some(mgr) = &hotkey_manager {
-            if let Ok(hk) = DictationEngine::parse_hotkey(&state.settings.hotkey) {
-                if mgr.register(hk).is_ok() {
-                    registered_hotkey_id.store(hk.id(), Ordering::Relaxed);
-                    registered_hotkey = Some(hk);
-                }
-            }
+        let mut text_view = TextViewState::default();
+        if let Some(latest) = state.history.first() {
+            text_view.scratchpad = latest.cleaned_text.clone();
+            text_view.last_target_app = latest.target_app.clone();
         }
-
-        let hk_engine = Arc::clone(&engine);
-        let hk_id_ref = Arc::clone(&registered_hotkey_id);
-        let hk_ctx = cc.egui_ctx.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            let active_id = hk_id_ref.load(Ordering::Relaxed);
-            if active_id != 0 && event.id() == active_id {
-                let mode = hk_engine.get_state().settings.hotkey_mode;
-                if mode == "push_to_talk" {
-                    match event.state {
-                        HotKeyState::Pressed => {
-                            if !hk_engine.is_listening() {
-                                let _ = hk_engine.start_dictation();
-                            }
-                        }
-                        HotKeyState::Released => {
-                            if hk_engine.is_listening() {
-                                hk_engine.stop_dictation();
-                            }
-                        }
-                    }
-                } else if event.state == HotKeyState::Pressed {
-                    hk_engine.toggle_dictation();
-                }
-                hk_ctx.request_repaint();
-            }
-        }));
-
-        let hidden_to_tray = Arc::new(AtomicBool::new(
-            std::env::args().any(|a| a == "--minimized"),
-        ));
-        let tray = setup_tray();
-        if let Some(t) = &tray {
-            let open_id = t.open_id.clone();
-            let quit_id = t.quit_id.clone();
-            let menu_engine = Arc::clone(&engine);
-            let menu_ctx = cc.egui_ctx.clone();
-            let menu_hidden = Arc::clone(&hidden_to_tray);
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                if event.id == open_id {
-                    menu_hidden.store(false, Ordering::Relaxed);
-                    typex::paste::restore_window_by_title("TypeX");
-                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    menu_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    menu_ctx.request_repaint();
-                } else if event.id == quit_id {
-                    menu_engine.cancel_dictation();
-                    std::process::exit(0);
-                }
-            }));
-
-            let tray_ctx = cc.egui_ctx.clone();
-            let tray_hidden = Arc::clone(&hidden_to_tray);
-            TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-                if matches!(
-                    ev,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        ..
-                    } | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                ) {
-                    tray_hidden.store(false, Ordering::Relaxed);
-                    typex::paste::restore_window_by_title("TypeX");
-                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    tray_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    tray_ctx.request_repaint();
-                }
-            }));
-        }
-
         let logo_tex = load_logo_texture(&cc.egui_ctx);
 
         Self {
             engine,
-            _capsule: capsule,
             active_tab: NavTab::TextView,
             logo_tex,
-            text_view: TextViewState::default(),
+            text_view,
             history_view: HistoryViewState::default(),
             dictionary_view: DictionaryViewState::default(),
             rules_view: RulesViewState::default(),
             settings_view: SettingsViewState::default(),
-            hotkey_manager,
-            registered_hotkey,
-            registered_hotkey_id,
-            _tray: tray,
-            hidden_to_tray,
             cached_state: state,
             icon_applied: false,
-            quitting: false,
         }
     }
 
-    fn update_global_hotkey(&mut self, spec: &str) {
-        let Some(mgr) = &self.hotkey_manager else {
-            return;
-        };
-        if let Some(old) = self.registered_hotkey.take() {
-            let _ = mgr.unregister(old);
-        }
-        self.registered_hotkey_id.store(0, Ordering::Relaxed);
-        if let Ok(new_hk) = DictationEngine::parse_hotkey(spec) {
-            if mgr.register(new_hk).is_ok() {
-                self.registered_hotkey_id.store(new_hk.id(), Ordering::Relaxed);
-                self.registered_hotkey = Some(new_hk);
-            }
-        }
-    }
-
-    fn poll_engine_events(&mut self) -> bool {
-        let mut dirty = false;
+    fn poll_engine_events(&mut self) {
         while let Some(ev) = self.engine.try_recv_event() {
             match ev {
-                EngineEvent::Level(_) => {}
-                EngineEvent::CapsuleState { phase, message, .. } => {
-                    if phase == typex::engine::CapsulePhase::Error {
-                        if let Some(msg) = message {
-                            self.text_view.status_msg = Some((msg, true));
-                        }
-                    }
-                    dirty = true;
-                }
-                EngineEvent::HistoryAdded(entry) => {
-                    self.text_view.scratchpad = entry.cleaned_text;
-                    self.text_view.last_target_app = entry.target_app;
-                    self.text_view.status_msg = None;
-                    dirty = true;
-                }
                 EngineEvent::RerunCleanup(res) => {
                     self.text_view.is_rerunning = false;
                     match res {
                         Ok(cleaned) => {
                             self.text_view.scratchpad = cleaned;
-                            self.text_view.status_msg =
-                                Some(("AI cleanup complete".into(), false));
+                            self.text_view.status_msg = Some(("AI cleanup complete".into(), false));
                         }
-                        Err(e) => {
-                            self.text_view.status_msg = Some((e, true));
-                        }
+                        Err(e) => self.text_view.status_msg = Some((e, true)),
                     }
                 }
                 EngineEvent::TestConnection(res) => {
@@ -280,45 +393,30 @@ impl TypeXApp {
                             self.settings_view.status_msg =
                                 Some((format!("Connected! Loaded {count} models."), false));
                         }
-                        Err(e) => {
-                            self.settings_view.status_msg = Some((e, true));
-                        }
+                        Err(e) => self.settings_view.status_msg = Some((e, true)),
                     }
                 }
+                _ => {}
             }
         }
-        dirty
     }
 }
 
-impl eframe::App for TypeXApp {
+impl eframe::App for TypeXUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.icon_applied {
             typex::paste::apply_exe_icon_to_window("TypeX");
             self.icon_applied = true;
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            self.hidden_to_tray.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            typex::sys_win::trim_working_set();
-            return;
-        }
 
-        let events_dirty = self.poll_engine_events();
+        self.poll_engine_events();
 
-        if self.hidden_to_tray.load(Ordering::Relaxed) {
-            if events_dirty {
-                self.cached_state = self.engine.get_state();
-                typex::sys_win::trim_working_set();
-            }
-            return;
-        }
-
-        let had_input = ctx.input(|i| i.pointer.any_released() || !i.events.is_empty());
-        if events_dirty || had_input {
+        let had_click = ctx.input(|i| i.pointer.any_released());
+        if had_click {
+            sys_win::post_to_tray_host(WM_APP_RELOAD_STATE);
             self.cached_state = self.engine.get_state();
         }
+
         let state = &self.cached_state;
         let is_listening = self.engine.is_listening();
 
@@ -361,24 +459,17 @@ impl eframe::App for TypeXApp {
 
                 for tab in NavTab::ALL {
                     let selected = self.active_tab == tab;
-                    let (bg, fg, border) = if selected {
-                        (theme::BG_CARD, theme::INK, theme::HAIRLINE_STRONG)
-                    } else {
-                        (egui::Color32::TRANSPARENT, theme::MUTED, egui::Color32::TRANSPARENT)
-                    };
                     let row_w = ui.available_width();
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(row_w, 36.0), egui::Sense::click());
                     let hovered = resp.hovered();
-                    let fill = if selected {
-                        bg
-                    } else if hovered {
+                    let fill = if selected || hovered {
                         theme::BG_CARD
                     } else {
                         egui::Color32::TRANSPARENT
                     };
                     let stroke = if selected {
-                        Stroke::new(1.0_f32, border)
+                        Stroke::new(1.0_f32, theme::HAIRLINE_STRONG)
                     } else {
                         Stroke::NONE
                     };
@@ -397,7 +488,7 @@ impl eframe::App for TypeXApp {
                     } else if hovered {
                         theme::BODY
                     } else {
-                        fg
+                        theme::MUTED
                     };
                     ui.painter().text(
                         egui::pos2(rect.left() + 14.0, rect.center().y),
@@ -456,43 +547,25 @@ impl eframe::App for TypeXApp {
 
                 ui.add_space(10.0);
 
-                let dictate_btn = if is_listening {
-                    egui::Button::new(
-                        egui::RichText::new("Stop")
-                            .color(theme::INK)
-                            .size(14.0)
-                            .strong(),
-                    )
-                    .fill(theme::ROSE)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme::RADIUS_CONTROL))
-                    .min_size(Vec2::new(ui.available_width(), 38.0))
-                } else {
-                    egui::Button::new(
-                        egui::RichText::new("Dictate")
-                            .color(theme::ON_PRIMARY)
-                            .size(14.0)
-                            .strong(),
-                    )
-                    .fill(theme::PRIMARY)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(theme::RADIUS_CONTROL))
-                    .min_size(Vec2::new(ui.available_width(), 38.0))
-                };
+                let dictate_btn = egui::Button::new(
+                    egui::RichText::new("Dictate")
+                        .color(theme::ON_PRIMARY)
+                        .size(14.0)
+                        .strong(),
+                )
+                .fill(theme::PRIMARY)
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(theme::RADIUS_CONTROL))
+                .min_size(Vec2::new(ui.available_width(), 38.0));
 
                 let btn_clicked = ui
                     .vertical_centered(|ui| ui.add(dictate_btn).clicked())
                     .inner;
                 if btn_clicked {
-                    if is_listening {
-                        self.engine.stop_dictation();
-                    } else if let Err(e) = self.engine.start_dictation() {
-                        self.text_view.status_msg = Some((e, true));
-                    }
+                    sys_win::post_to_tray_host(WM_APP_START_DICTATION);
                 }
             });
 
-        let mut hotkey_to_update: Option<String> = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -526,27 +599,18 @@ impl eframe::App for TypeXApp {
                 }
                 NavTab::Settings => {
                     let act = self.settings_view.show(ui, &self.engine, &state.settings);
-                    if let Some(new_hk) = act.hotkey_updated {
-                        hotkey_to_update = Some(new_hk);
+                    if act.hotkey_updated.is_some() {
+                        sys_win::post_to_tray_host(WM_APP_RELOAD_STATE);
                     }
                 }
             });
-        if let Some(new_hk) = hotkey_to_update {
-            self.update_global_hotkey(&new_hk);
-        }
     }
 }
 
-fn main() -> eframe::Result<()> {
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let Some(_instance_guard) = typex::sys_win::acquire_single_instance_or_focus(!start_minimized)
-    else {
-        return Ok(());
-    };
+fn run_ui_window() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([880.0, 600.0])
-        .with_visible(!start_minimized);
+        .with_min_inner_size([880.0, 600.0]);
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -560,6 +624,16 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TypeX",
         options,
-        Box::new(|cc| Ok(Box::new(TypeXApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(TypeXUiApp::new(cc)))),
     )
+}
+
+fn main() {
+    let is_ui = std::env::args().any(|a| a == "--ui");
+    if is_ui {
+        let _ = run_ui_window();
+    } else {
+        let start_minimized = std::env::args().any(|a| a == "--minimized");
+        run_tray_host(start_minimized);
+    }
 }

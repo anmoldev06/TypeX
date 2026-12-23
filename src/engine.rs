@@ -184,6 +184,19 @@ impl DictationEngine {
             .clone()
     }
 
+    pub fn reload_from_disk(&self) -> Settings {
+        let fresh = AppStore::load();
+        let fresh_payload = fresh
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Ok(mut guard) = self.core.store.data.lock() {
+            *guard = fresh_payload.clone();
+        }
+        fresh_payload.settings
+    }
+
     pub fn save_settings(&self, settings: Settings) -> Result<(), String> {
         sys_win::set_launch_on_startup(settings.launch_on_startup)?;
         let mut data = self

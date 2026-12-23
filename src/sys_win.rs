@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, HWND, MAX_PATH,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM,
+    MAX_PATH, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -23,7 +25,24 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Ensures only one TypeX instance runs. If already running, focuses the existing window and returns None.
+pub const WM_APP_SHOW_UI: u32 = WM_APP + 10;
+pub const WM_APP_RELOAD_STATE: u32 = WM_APP + 11;
+pub const WM_APP_START_DICTATION: u32 = WM_APP + 12;
+pub const WM_APP_STOP_DICTATION: u32 = WM_APP + 13;
+
+pub fn post_to_tray_host(msg: u32) -> bool {
+    let title: Vec<u16> = "TypeX_TrayHost\0".encode_utf16().collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+            if !hwnd.0.is_null() {
+                return PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0)).is_ok();
+            }
+        }
+    }
+    false
+}
+
+/// Ensures only one TypeX instance runs. If already running, signals the tray host to show UI and returns None.
 pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<SingleInstanceGuard> {
     let name: Vec<u16> = "Local\\TypeX_SingleInstance_Mutex_v1\0"
         .encode_utf16()
@@ -35,7 +54,9 @@ pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<Single
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
             if restore_existing {
-                crate::paste::restore_window_by_title("TypeX");
+                if !post_to_tray_host(WM_APP_SHOW_UI) {
+                    crate::paste::restore_window_by_title("TypeX");
+                }
             }
             return None;
         }
