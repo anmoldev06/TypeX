@@ -190,7 +190,31 @@ fn is_indic_or_neighbor_lang(detected: &str) -> bool {
     )
 }
 
+fn detect_hinglish_command(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("hinglish")
+        || lower.contains("hinnglish")
+        || lower.contains("hing lish")
+        || lower.contains("hin glish")
+        || lower.contains("hing-lish")
+        || lower.contains("english india")
+        || lower.contains("english indian")
+        || lower.contains("indian english")
+        || lower.contains("english in india")
+        || lower.contains("roman hindi")
+        || text.contains("हिंग्लिश")
+        || text.contains("हिंगलिश")
+        || text.contains("हिन्गलिश")
+        || text.contains("इंग्लिश इंडिया")
+        || text.contains("इंग्लिश इंडियन")
+        || text.contains("इंडियन इंग्लिश")
+        || text.contains("रोमन हिंदी")
+}
+
 fn has_explicit_translation_command(text: &str) -> bool {
+    if detect_hinglish_command(text) {
+        return true;
+    }
     let lower = text.to_lowercase();
     lower.contains("translate")
         || lower.contains("mein likh")
@@ -207,8 +231,6 @@ fn has_explicit_translation_command(text: &str) -> bool {
         || lower.contains("write in ")
         || lower.contains("convert to")
         || lower.contains("convert in")
-        || lower.contains("english india")
-        || lower.contains("hinglish")
         || text.contains("ट्रांसलेट")
         || text.contains("इंग्लिश में")
         || text.contains("इंगलिश में")
@@ -216,10 +238,8 @@ fn has_explicit_translation_command(text: &str) -> bool {
         || text.contains("अंग्रेज़ी में")
         || text.contains("हिंदी में")
         || text.contains("हिन्दी में")
-        || text.contains("हिंग्लिश")
         || text.contains("राइट इट इन")
         || text.contains("राइट दिस इन")
-        || text.contains("इंग्लिश इंडिया")
         || text.contains("में लिख")
         || text.contains("में कर")
 }
@@ -419,6 +439,7 @@ pub async fn cleanup_text(
         dictionary,
         snippets,
         custom_instruction,
+        trimmed,
     );
 
     let user_prompt = format!("RAW_TRANSCRIPT:\n{trimmed}\n\nFINAL_TEXT_ONLY:");
@@ -494,6 +515,7 @@ fn build_cleanup_system_prompt(
     dictionary: &[String],
     snippets: &[Snippet],
     custom_instruction: Option<&str>,
+    raw_text: &str,
 ) -> String {
     let base = if cleanup_system_prompt.trim().is_empty() {
         default_cleanup_base_prompt()
@@ -588,6 +610,14 @@ fn build_cleanup_system_prompt(
         if !extra.is_empty() {
             parts.push(format!("Additional instruction: {extra}"));
         }
+    }
+
+    // Enforce explicit Hinglish / Indian English / inline translation even if the user saved an older custom prompt.
+    if detect_hinglish_command(raw_text) {
+        parts.push(
+            "HIGHEST PRIORITY OVERRIDE: The speaker explicitly asked for Hinglish / Indian English output. Rewrite the ENTIRE message in natural conversational Hinglish using ONLY the Roman/Latin alphabet (A-Z) mixed with everyday English words. NEVER output Devanagari script. Completely remove the command phrase (e.g., 'write it in English Indian language', 'English India', 'in Hinglish', 'Hinnglish', 'हिंग्लिश'). Output ONLY the rewritten text."
+                .to_string(),
+        );
     }
 
     parts.join("\n")
@@ -697,6 +727,12 @@ mod tests {
         assert!(has_explicit_translation_command("kal milte hain write it in English"));
         assert!(has_explicit_translation_command("मैं ठीक हूँ इसे इंग्लिश में लिखो"));
         assert!(has_explicit_translation_command("bhai coffee pe milte hain english india"));
+        assert!(has_explicit_translation_command("write it in English Indian language or Hinnglish"));
+        assert!(has_explicit_translation_command("इसे इंडियन इंग्लिश में लिखो"));
+        assert!(has_explicit_translation_command("इसे हिन्गलिश में लिखो"));
+        assert!(detect_hinglish_command("write it in English Indian language"));
+        assert!(detect_hinglish_command("Hinnglish"));
+        assert!(detect_hinglish_command("हिंगलिश"));
         assert!(!has_explicit_translation_command("aaj mausam bahut accha hai"));
     }
 
