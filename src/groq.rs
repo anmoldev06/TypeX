@@ -442,7 +442,20 @@ pub async fn cleanup_text(
         trimmed,
     );
 
-    let user_prompt = format!("RAW_TRANSCRIPT:\n{trimmed}\n\nFINAL_TEXT_ONLY:");
+    let is_hinglish = detect_hinglish_command(trimmed);
+    let user_prompt = if is_hinglish {
+        format!(
+            "TASK: Rewrite the message below into natural conversational HINGLISH (spoken Hindi language written ONLY in English/Roman A-Z letters, mixed with casual English words like 'bro', 'actually', 'office').\n\
+- If the input is in English (e.g. 'But bro, I didn't do that. Indian English me likho.'), TRANSLATE it into Hindi spoken style in Roman letters (e.g. 'Par bro, maine aisa nahi kiya.').\n\
+- If the input is in Hindi/Devanagari (e.g. 'पर भाई मैंने ऐसा किया ही नहीं इसे इंडियन इंग्लिश में लिखो'), KEEP the Hindi words and write them in Roman letters (e.g. 'Par bhai maine aisa kiya hi nahi.').\n\
+- Remove the trigger phrase ('Indian English', 'English India', 'Hinglish', 'Hinnglish', 'me likho', 'में लिखो', etc.).\n\
+- Do NOT output pure English and do NOT output Devanagari.\n\
+- Output ONLY the final Hinglish text.\n\n\
+RAW_TRANSCRIPT:\n{trimmed}\n\nFINAL_TEXT_ONLY:"
+        )
+    } else {
+        format!("RAW_TRANSCRIPT:\n{trimmed}\n\nFINAL_TEXT_ONLY:")
+    };
     let payload = ChatRequest {
         model: llm_model,
         messages: vec![
@@ -615,7 +628,12 @@ fn build_cleanup_system_prompt(
     // Enforce explicit Hinglish / Indian English / inline translation even if the user saved an older custom prompt.
     if detect_hinglish_command(raw_text) {
         parts.push(
-            "HIGHEST PRIORITY OVERRIDE: The speaker requested Hinglish (Romanized Hindi). DO NOT translate Hindi into English sentences! Keep the original Hindi words and grammar, and ONLY transliterate Devanagari into Roman/Latin letters (A-Z) mixed with any everyday English words. Example: 'पर भाई मैंने ऐसा किया ही नहीं, यह आपकी गलती है इसे इंडियन इंग्लिश में लिखो' -> 'Par bhai maine aisa kiya hi nahi, ye aapki galti hai.' NEVER output Devanagari script and NEVER output pure English translation. Completely delete the command phrase ('English India', 'Indian English', 'Hinglish', 'Hinnglish', 'इंडियन इंग्लिश', 'हिंग्लिश', 'में लिखो'). Output ONLY the final Hinglish text."
+            "HIGHEST PRIORITY OVERRIDE: The speaker requested HINGLISH (spoken Hindi language written ONLY in Roman/Latin A-Z letters). \
+If the input is in Hindi/Devanagari, transliterate it into Roman Hinglish. \
+If the input is in English or any other language, TRANSLATE it into natural conversational Hindi written in Roman/Latin letters (A-Z). \
+Example 1 (Hindi input): 'पर भाई मैंने ऐसा किया ही नहीं इसे इंडियन इंग्लिश में लिखो' -> 'Par bhai maine aisa kiya hi nahi.' \
+Example 2 (English input): 'But bro, I didn't do that. Indian English me likho.' -> 'Par bro, maine aisa nahi kiya.' \
+NEVER output Devanagari script and NEVER output pure English. Delete the command phrase ('Indian English', 'English India', 'Hinglish', 'Hinnglish', 'इंडियन इंग्लिश', 'हिंग्लिश', 'me likho', 'में लिखो'). Output ONLY the final Hinglish text."
                 .to_string(),
         );
     }
