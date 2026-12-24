@@ -366,6 +366,145 @@ impl DictationEngine {
         paste::write_clipboard_text(text)
     }
 
+    pub fn run_text_fix(&self, mode: groq::TextFixMode) {
+        let target = paste::capture_foreground_window();
+        // Refuse TypeX's own UI window and terminal windows (where Ctrl+C interrupts processes).
+        if target.process_name.eq_ignore_ascii_case("typex.exe") {
+            return;
+        }
+        let class_name = paste::foreground_window_class(target.hwnd);
+        if paste::is_terminal_window(&class_name) {
+            self.core.emit_capsule_state(
+                CapsulePhase::Error,
+                Some("Not supported in terminals".into()),
+                Some(target.process_name),
+            );
+            let core = Arc::clone(&self.core);
+            self.runtime.spawn(async move {
+                core.schedule_idle_reset(0, 2200);
+            });
+            return;
+        }
+
+        let generation = {
+            let Ok(mut session) = self.core.dictation.lock() else {
+                return;
+            };
+            if session.phase != DictationPhase::Idle {
+                self.core.emit_capsule_state(
+                    CapsulePhase::Error,
+                    Some("Still working...".into()),
+                    None,
+                );
+                return;
+            }
+            session.phase = DictationPhase::Processing;
+            session.target = Some(target.clone());
+            session.generation = session.generation.wrapping_add(1);
+            session.generation
+        };
+
+        let snapshot = self.get_state();
+        let core = Arc::clone(&self.core);
+        let app_name_opt = if target.process_name.is_empty() {
+            None
+        } else {
+            Some(target.process_name.clone())
+        };
+
+        self.runtime.spawn(async move {
+            core.emit_capsule_state(
+                CapsulePhase::Cleaning,
+                Some(format!("Fixing ({})...", mode.label())),
+                app_name_opt.clone(),
+            );
+
+            let (selected, original_clipboard) = match paste::capture_selection_via_copy().await {
+                Ok(res) => res,
+                Err(err) => {
+                    if let Ok(mut s) = core.dictation.lock() {
+                        s.phase = DictationPhase::Idle;
+                        s.target = None;
+                    }
+                    core.emit_capsule_state(CapsulePhase::Error, Some(err), app_name_opt);
+                    core.schedule_idle_reset(generation, 2200);
+                    return;
+                }
+            };
+
+            if selected.chars().count() > 8000 {
+                if let Some(prev) = &original_clipboard {
+                    let _ = paste::write_clipboard_text(prev);
+                }
+                if let Ok(mut s) = core.dictation.lock() {
+                    s.phase = DictationPhase::Idle;
+                    s.target = None;
+                }
+                core.emit_capsule_state(
+                    CapsulePhase::Error,
+                    Some("Selection too long (8000 char max)".into()),
+                    app_name_opt,
+                );
+                core.schedule_idle_reset(generation, 2400);
+                return;
+            }
+
+            let fixed = match groq::simplify_text(
+                &core.http,
+                &snapshot.settings.groq_api_key,
+                &snapshot.settings.llm_model,
+                &snapshot.settings.fix_prompt,
+                mode,
+                &selected,
+            )
+            .await
+            {
+                Ok(text) => text,
+                Err(err) => {
+                    if let Some(prev) = &original_clipboard {
+                        let _ = paste::write_clipboard_text(prev);
+                    }
+                    if let Ok(mut s) = core.dictation.lock() {
+                        s.phase = DictationPhase::Idle;
+                        s.target = None;
+                    }
+                    core.emit_capsule_state(CapsulePhase::Error, Some(err), app_name_opt);
+                    core.schedule_idle_reset(generation, 2600);
+                    return;
+                }
+            };
+
+            match paste::replace_selection_if_focused(&fixed, target.hwnd).await {
+                Ok(true) => {
+                    core.emit_capsule_state(
+                        CapsulePhase::Done,
+                        Some(format!("Fixed ({})", mode.label())),
+                        app_name_opt,
+                    );
+                }
+                Ok(false) => {
+                    core.emit_capsule_state(
+                        CapsulePhase::Done,
+                        Some("Copied (window changed)".into()),
+                        app_name_opt,
+                    );
+                }
+                Err(err) => {
+                    if let Some(prev) = &original_clipboard {
+                        let _ = paste::write_clipboard_text(prev);
+                    }
+                    core.emit_capsule_state(CapsulePhase::Error, Some(err), app_name_opt);
+                }
+            }
+
+            if let Ok(mut s) = core.dictation.lock() {
+                s.phase = DictationPhase::Idle;
+                s.target = None;
+            }
+            core.schedule_idle_reset(generation, 1400);
+        });
+    }
+
     pub fn warm_up_audio(&self) {
         let mic = self.get_state().settings.input_device;
         let preferred = if mic.trim().is_empty() {

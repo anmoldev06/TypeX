@@ -5,12 +5,12 @@
   # TypeX
 
   **Pure Rust Cloud Voice Dictation & AI Text Cleanup for Windows**  
-  *Ultra-lightweight (**0.0% idle CPU, 1.5 MB idle RAM**, ~8.3 MB installer, zero WebView2/Electron) powered by Groq Whisper & LLMs.*
+  *Ultra-lightweight (**0.0% idle CPU, 1.5 MB idle RAM**, ~5.9 MB installer, zero WebView2/Electron) powered by Groq Whisper & `qwen/qwen3.8-27b`.*
 
   [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0a0a0a?style=for-the-badge&logo=windows)](https://github.com/anmoldev06/TypeX)
   [![Built With](https://img.shields.io/badge/Built%20With-Pure%20Rust-68a888?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
   [![Powered By](https://img.shields.io/badge/Powered%20By-Groq%20API-0a0a0a?style=for-the-badge)](https://groq.com)
-  [![Release](https://img.shields.io/badge/Release-v1.0.0-68a888?style=for-the-badge)](https://github.com/anmoldev06/TypeX/releases)
+  [![Release](https://img.shields.io/badge/Release-v1.1.0-68a888?style=for-the-badge)](https://github.com/anmoldev06/TypeX/releases)
   [![License](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
 
   <br />
@@ -41,7 +41,7 @@ TypeX uses a **split-process architecture** so it stays virtually invisible whil
 |---|---:|---:|---|
 | **Idle in System Tray** | **0.0%** | **~1.5 MB** | Pure Win32 `GetMessageW` host (`TypeX_TrayHost`) + global hotkey + hidden capsule |
 | **Before optimization** *(single `eframe` process)* | 4.5% | ~50.1 MB | `egui`/`winit`/OpenGL event loop running while hidden |
-| **Installer Download Size** | — | **~8.3 MB** | Per-user Inno Setup installer (`TypeX-Setup-v1.0.0.exe`, zero UAC) |
+| **Installer Download Size** | — | **~5.9 MB** | Per-user Inno Setup installer (`TypeX-Setup-v1.1.0.exe`, LTO + stripped, zero UAC) |
 
 How TypeX achieves **0.0% CPU / 1.5 MB RAM** at idle:
 1. **Split processes**: Background `typex.exe` is a pure Win32 `GetMessageW` message loop for tray, global hotkey, and floating capsule — zero `egui`/`winit`/OpenGL spinning in the background.
@@ -61,7 +61,12 @@ How TypeX achieves **0.0% CPU / 1.5 MB RAM** at idle:
   - Atomic `.part` → `.exe` download, PE `MZ` header check, `SHA256SUMS.txt` verification, and silent per-user installer upgrade with auto-relaunch.
   - Automatic data backups (`state.json.pre-update.bak` and corrupt-file backup guard) so user data is never lost.
 - **💊 Native Win32 Floating Capsule**: Always-on-top, non-focusing pill overlay (`SetWindowRgn` + `WS_EX_NOACTIVATE`) with real-time 30fps audio waveform, Stop & Cancel controls, and crash-safe text truncation.
-- **🎙️ Groq Whisper + Smart Language Lock**: Supports `whisper-large-v3-turbo`, `whisper-large-v3`, and `distil-whisper-large-v3-en` with `Allowed Languages` filtering and automatic Indic/Urdu-to-Hindi Devanagari fallback.
+- **✏️ Text Fix Shortcuts (Select & Replace Anywhere)**:
+  - Select text in any Windows app and press a customizable shortcut to simplify/fix and replace it in place via Groq (`qwen/qwen3.8-27b` default).
+  - Defaults: **`Ctrl+Shift+S`** (English India / Hinglish), **`Ctrl+Shift+H`** (Hindi Devanagari), **`Ctrl+Shift+E`** (English).
+  - Safe by design: blocks terminal windows (`cmd`, Windows Terminal, `mintty`), refuses `> 8,000` chars or cut-off outputs, restores original clipboard on error, and only pastes if the original window is still focused.
+  - Editable Simplify system prompt with one-click **Reset to Default** in **Settings → Text Fix Shortcuts**.
+- **🎙️ Groq Whisper + Smart Language Lock**: Supports `whisper-large-v3-turbo`, `whisper-large-v3`, and live-fetched Groq models (`qwen/qwen3.8-27b` default LLM) with `Allowed Languages` filtering and Indic/Urdu-to-Hindi fallback.
 - **✨ AI Cleanup, Rules & Inline Voice Commands**:
   - Filler-word removal, spoken self-correction resolution, and list formatting.
   - Per-app formatting rules (e.g., `Code.exe`, `slack.exe`, `chrome.exe`).
@@ -75,7 +80,7 @@ How TypeX achieves **0.0% CPU / 1.5 MB RAM** at idle:
 
 ## 🚀 Quick Start
 
-1. **Download the Installer**: Grab `TypeX-Setup-v1.0.0.exe` from the [**Latest Release**](https://github.com/anmoldev06/TypeX/releases/latest) and run the Windows Setup Wizard (no admin/UAC required).
+1. **Download the Installer**: Grab `TypeX-Setup-v1.1.0.exe` from the [**Latest Release**](https://github.com/anmoldev06/TypeX/releases/latest) and run the Windows Setup Wizard (no admin/UAC required).
 2. **Add Your Groq API Key**: Open **TypeX**, go to **Settings -> Groq API & Models**, paste your Groq API key (`gsk_...`), and click **Test Connection** to load live models.
 3. **Dictate Anywhere**: Press **`Alt+Space`** (or record your own shortcut in **Settings**), speak, and press the hotkey again (or click **■** on the capsule) to clean & auto-paste into your active app.
 
@@ -86,7 +91,10 @@ How TypeX achieves **0.0% CPU / 1.5 MB RAM** at idle:
 | Action | Default Control | Notes |
 |---|---|---|
 | **Start / Stop Dictation** | `Alt+Space` (configurable) | Supports **Toggle** or **Push to Talk** modes in Settings |
-| **Record Custom Hotkey** | Click Hotkey box in Settings | Captures modifiers + key (`Esc` cancels) |
+| **Text Fix — Hinglish (English India)** | `Ctrl+Shift+S` (configurable) | Select text anywhere → simplifies into Roman-script Hinglish |
+| **Text Fix — Hindi (Devanagari)** | `Ctrl+Shift+H` (configurable) | Select text anywhere → simplifies into everyday Devanagari Hindi |
+| **Text Fix — English** | `Ctrl+Shift+E` (configurable) | Select text anywhere → simplifies into clean English |
+| **Record Custom Hotkey** | Click Hotkey box in Settings | Captures modifiers + key (`Esc` cancels, **Clear** unassigns) |
 | **Stop & Transcribe (Capsule)** | Green `■` button | Finishes recording and runs Whisper + LLM cleanup |
 | **Cancel Dictation (Capsule)** | `×` button | Discards audio and hides capsule immediately |
 | **Hide to System Tray** | Window Close (`×`) | Keeps hotkey & tray menu active in background |

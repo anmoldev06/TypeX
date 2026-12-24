@@ -124,11 +124,83 @@ fn notify_ui_window_reload() {
     }
 }
 
+struct HotkeyIds {
+    dictate: AtomicU32,
+    fix_hinglish: AtomicU32,
+    fix_hindi: AtomicU32,
+    fix_english: AtomicU32,
+}
+
+impl HotkeyIds {
+    fn new() -> Self {
+        Self {
+            dictate: AtomicU32::new(0),
+            fix_hinglish: AtomicU32::new(0),
+            fix_hindi: AtomicU32::new(0),
+            fix_english: AtomicU32::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        self.dictate.store(0, Ordering::Relaxed);
+        self.fix_hinglish.store(0, Ordering::Relaxed);
+        self.fix_hindi.store(0, Ordering::Relaxed);
+        self.fix_english.store(0, Ordering::Relaxed);
+    }
+}
+
+fn register_slot(
+    mgr: &GlobalHotKeyManager,
+    spec: &str,
+    id_slot: &AtomicU32,
+) -> Option<HotKey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        id_slot.store(0, Ordering::Relaxed);
+        return None;
+    }
+    let hk = DictationEngine::parse_hotkey(trimmed).ok()?;
+    if mgr.register(hk).is_ok() {
+        id_slot.store(hk.id(), Ordering::Relaxed);
+        Some(hk)
+    } else {
+        id_slot.store(0, Ordering::Relaxed);
+        None
+    }
+}
+
+fn register_all_hotkeys(
+    mgr: &GlobalHotKeyManager,
+    settings: &typex::store::Settings,
+    registered: &mut Vec<HotKey>,
+    ids: &HotkeyIds,
+) {
+    for old in registered.drain(..) {
+        let _ = mgr.unregister(old);
+    }
+    ids.clear();
+
+    if let Some(hk) = register_slot(mgr, &settings.hotkey, &ids.dictate) {
+        registered.push(hk);
+    }
+    if settings.text_fix_enabled {
+        if let Some(hk) = register_slot(mgr, &settings.fix_hotkey_hinglish, &ids.fix_hinglish) {
+            registered.push(hk);
+        }
+        if let Some(hk) = register_slot(mgr, &settings.fix_hotkey_hindi, &ids.fix_hindi) {
+            registered.push(hk);
+        }
+        if let Some(hk) = register_slot(mgr, &settings.fix_hotkey_english, &ids.fix_english) {
+            registered.push(hk);
+        }
+    }
+}
+
 struct TrayHostCtx {
     engine: Arc<DictationEngine>,
     hotkey_manager: Option<GlobalHotKeyManager>,
-    registered_hotkey: std::sync::Mutex<Option<HotKey>>,
-    registered_hotkey_id: Arc<AtomicU32>,
+    registered_hotkeys: std::sync::Mutex<Vec<HotKey>>,
+    hotkey_ids: Arc<HotkeyIds>,
 }
 
 unsafe extern "system" fn tray_host_wnd_proc(
@@ -156,17 +228,8 @@ unsafe extern "system" fn tray_host_wnd_proc(
                 let host = &*ptr;
                 let settings = host.engine.reload_from_disk();
                 if let Some(mgr) = &host.hotkey_manager {
-                    if let Ok(mut rk) = host.registered_hotkey.lock() {
-                        if let Some(old) = rk.take() {
-                            let _ = mgr.unregister(old);
-                        }
-                        host.registered_hotkey_id.store(0, Ordering::Relaxed);
-                        if let Ok(new_hk) = DictationEngine::parse_hotkey(&settings.hotkey) {
-                            if mgr.register(new_hk).is_ok() {
-                                host.registered_hotkey_id.store(new_hk.id(), Ordering::Relaxed);
-                                *rk = Some(new_hk);
-                            }
-                        }
+                    if let Ok(mut list) = host.registered_hotkeys.lock() {
+                        register_all_hotkeys(mgr, &settings, &mut list, &host.hotkey_ids);
                     }
                 }
             }
@@ -238,22 +301,22 @@ fn run_tray_host(start_minimized: bool) {
 
     let state = engine.get_state();
     let hotkey_manager = GlobalHotKeyManager::new().ok();
-    let mut initial_hk = None;
-    let registered_hotkey_id = Arc::new(AtomicU32::new(0));
+    let mut initial_hotkeys = Vec::new();
+    let hotkey_ids = Arc::new(HotkeyIds::new());
     if let Some(mgr) = &hotkey_manager {
-        if let Ok(hk) = DictationEngine::parse_hotkey(&state.settings.hotkey) {
-            if mgr.register(hk).is_ok() {
-                registered_hotkey_id.store(hk.id(), Ordering::Relaxed);
-                initial_hk = Some(hk);
-            }
-        }
+        register_all_hotkeys(mgr, &state.settings, &mut initial_hotkeys, &hotkey_ids);
     }
 
     let hk_engine = Arc::clone(&engine);
-    let hk_id_ref = Arc::clone(&registered_hotkey_id);
+    let hk_ids_ref = Arc::clone(&hotkey_ids);
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        let active_id = hk_id_ref.load(Ordering::Relaxed);
-        if active_id != 0 && event.id() == active_id {
+        let ev_id = event.id();
+        let dictate_id = hk_ids_ref.dictate.load(Ordering::Relaxed);
+        let fix_hinglish_id = hk_ids_ref.fix_hinglish.load(Ordering::Relaxed);
+        let fix_hindi_id = hk_ids_ref.fix_hindi.load(Ordering::Relaxed);
+        let fix_english_id = hk_ids_ref.fix_english.load(Ordering::Relaxed);
+
+        if dictate_id != 0 && ev_id == dictate_id {
             let mode = hk_engine.get_state().settings.hotkey_mode;
             if mode == "push_to_talk" {
                 match event.state {
@@ -270,6 +333,14 @@ fn run_tray_host(start_minimized: bool) {
                 }
             } else if event.state == HotKeyState::Pressed {
                 hk_engine.toggle_dictation();
+            }
+        } else if event.state == HotKeyState::Pressed {
+            if fix_hinglish_id != 0 && ev_id == fix_hinglish_id {
+                hk_engine.run_text_fix(typex::groq::TextFixMode::Hinglish);
+            } else if fix_hindi_id != 0 && ev_id == fix_hindi_id {
+                hk_engine.run_text_fix(typex::groq::TextFixMode::Hindi);
+            } else if fix_english_id != 0 && ev_id == fix_english_id {
+                hk_engine.run_text_fix(typex::groq::TextFixMode::English);
             }
         }
     }));
@@ -306,8 +377,8 @@ fn run_tray_host(start_minimized: bool) {
     let host_ctx = Box::new(TrayHostCtx {
         engine,
         hotkey_manager,
-        registered_hotkey: std::sync::Mutex::new(initial_hk),
-        registered_hotkey_id,
+        registered_hotkeys: std::sync::Mutex::new(initial_hotkeys),
+        hotkey_ids,
     });
     let host_ptr = Box::into_raw(host_ctx);
 

@@ -24,7 +24,7 @@ const DEFAULT_WHISPER_MODELS: [&str; 2] = [
 ];
 
 const DEFAULT_LLM_MODELS: [&str; 2] = [
-    "llama-3.1-8b-instant",
+    "qwen/qwen3.8-27b",
     "llama-3.3-70b-versatile",
 ];
 
@@ -41,6 +41,14 @@ fn is_chat_llm_model(id: &str) -> bool {
         && !lower.contains("moderation")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Dictate,
+    FixHinglish,
+    FixHindi,
+    FixEnglish,
+}
+
 #[derive(Default)]
 pub struct SettingsViewState {
     pub draft: Option<Settings>,
@@ -50,6 +58,7 @@ pub struct SettingsViewState {
     pub live_models: Vec<String>,
     pub input_devices: Option<Vec<String>>,
     pub recording_hotkey: bool,
+    pub recording_target: Option<HotkeyTarget>,
     pub status_msg: Option<(String, bool)>,
     pub checking_update: bool,
     pub updating: bool,
@@ -102,7 +111,7 @@ impl SettingsViewState {
             ui.add_space(6.0);
         }
 
-        if self.recording_hotkey {
+        if self.recording_hotkey || self.recording_target.is_some() {
             let captured = ui.input(|i| {
                 for ev in &i.events {
                     if let egui::Event::Key {
@@ -139,11 +148,18 @@ impl SettingsViewState {
             });
 
             if let Some(res) = captured {
+                let target = self.recording_target.unwrap_or(HotkeyTarget::Dictate);
                 self.recording_hotkey = false;
+                self.recording_target = None;
                 if let Ok(spec) = res {
                     match DictationEngine::parse_hotkey(&spec) {
                         Ok(_) => {
-                            draft.hotkey = spec.clone();
+                            match target {
+                                HotkeyTarget::Dictate => draft.hotkey = spec.clone(),
+                                HotkeyTarget::FixHinglish => draft.fix_hotkey_hinglish = spec.clone(),
+                                HotkeyTarget::FixHindi => draft.fix_hotkey_hindi = spec.clone(),
+                                HotkeyTarget::FixEnglish => draft.fix_hotkey_english = spec.clone(),
+                            }
                             if let Err(e) = engine.save_settings(draft.clone()) {
                                 self.status_msg = Some((e, true));
                             } else {
@@ -535,7 +551,99 @@ impl SettingsViewState {
 
             ui.add_space(12.0);
 
-            // 4. Audio & Microphone
+            // 4. Text Fix Shortcuts (Select text anywhere → Simplify in place via Groq)
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new("Text Fix Shortcuts (Select & Replace)")
+                        .color(theme::INK)
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Select text in any app and press a shortcut to fix & replace it using Groq. Terminal windows are blocked automatically.",
+                    )
+                    .color(theme::MUTED)
+                    .size(12.0),
+                );
+                ui.add_space(8.0);
+
+                let prev_enabled = draft.text_fix_enabled;
+                toggle_row(
+                    ui,
+                    "Enable Text Fix Shortcuts",
+                    "Registers the 3 simplify shortcuts below in the background tray host",
+                    &mut draft.text_fix_enabled,
+                    &mut save_needed,
+                );
+                if draft.text_fix_enabled != prev_enabled {
+                    action.hotkey_updated = Some(draft.fix_hotkey_hinglish.clone());
+                }
+
+                let mut changed_fix_hotkey = false;
+                text_fix_hotkey_row(
+                    ui,
+                    "Simplify — English India / Hinglish",
+                    HotkeyTarget::FixHinglish,
+                    &mut draft.fix_hotkey_hinglish,
+                    &mut self.recording_target,
+                    &mut self.recording_hotkey,
+                    &mut changed_fix_hotkey,
+                );
+                text_fix_hotkey_row(
+                    ui,
+                    "Simplify — Hindi (Devanagari)",
+                    HotkeyTarget::FixHindi,
+                    &mut draft.fix_hotkey_hindi,
+                    &mut self.recording_target,
+                    &mut self.recording_hotkey,
+                    &mut changed_fix_hotkey,
+                );
+                text_fix_hotkey_row(
+                    ui,
+                    "Simplify — English",
+                    HotkeyTarget::FixEnglish,
+                    &mut draft.fix_hotkey_english,
+                    &mut self.recording_target,
+                    &mut self.recording_hotkey,
+                    &mut changed_fix_hotkey,
+                );
+                if changed_fix_hotkey {
+                    save_needed = true;
+                    action.hotkey_updated = Some(draft.fix_hotkey_hinglish.clone());
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Simplify System Prompt")
+                            .color(theme::BODY)
+                            .size(12.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::secondary_button("Reset to Default")).clicked() {
+                            draft.fix_prompt = typex::groq::default_simplify_prompt();
+                            save_needed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut draft.fix_prompt)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .lost_focus()
+                {
+                    save_needed = true;
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 5. Audio & Microphone
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -804,6 +912,62 @@ impl SettingsViewState {
 
         action
     }
+}
+
+fn text_fix_hotkey_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    target: HotkeyTarget,
+    value: &mut String,
+    recording_target: &mut Option<HotkeyTarget>,
+    recording_hotkey: &mut bool,
+    changed: &mut bool,
+) {
+    let is_recording = *recording_target == Some(target);
+    theme::soft_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(label).color(theme::INK).size(13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::secondary_button("Clear")).clicked() && !value.is_empty() {
+                    value.clear();
+                    *changed = true;
+                }
+                let display = if is_recording {
+                    "Press combo... (Esc cancel)".to_string()
+                } else if value.trim().is_empty() {
+                    "Unassigned".to_string()
+                } else {
+                    value.replace("CommandOrControl", "Ctrl")
+                };
+                let (bg, fg, border) = if is_recording {
+                    (theme::PRIMARY_DISABLED, theme::INK, theme::PRIMARY)
+                } else {
+                    (theme::BG_ELEVATED, theme::PRIMARY, theme::HAIRLINE_STRONG)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(display).color(fg).size(12.0).strong(),
+                        )
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .rounding(Rounding::same(theme::RADIUS_CONTROL))
+                        .min_size(Vec2::new(170.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    if is_recording {
+                        *recording_target = None;
+                    } else {
+                        *recording_hotkey = false;
+                        *recording_target = Some(target);
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(6.0);
 }
 
 fn mode_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {

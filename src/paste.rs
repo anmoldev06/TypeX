@@ -5,6 +5,7 @@ use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -12,13 +13,14 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, LoadIconW,
-    SendMessageW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, ICON_BIG, ICON_SMALL,
-    SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_SETICON,
+    BringWindowToTop, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    LoadIconW, SendMessageW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, ICON_BIG,
+    ICON_SMALL, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WM_SETICON,
 };
 
 #[derive(Debug, Clone)]
@@ -171,8 +173,83 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     Err(last_err)
 }
 
-fn read_clipboard_text() -> Option<String> {
+pub fn read_clipboard_text() -> Option<String> {
     Clipboard::new().ok()?.get_text().ok()
+}
+
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn foreground_window_class(hwnd_raw: isize) -> String {
+    if hwnd_raw == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(HWND(hwnd_raw as *mut c_void), &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+pub fn is_terminal_window(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty"
+    )
+}
+
+/// Captures currently selected text from the active window via Ctrl+C.
+/// Returns `(selected_text, original_clipboard)` so caller can restore on error.
+pub async fn capture_selection_via_copy() -> Result<(String, Option<String>), String> {
+    let original = read_clipboard_text();
+    let seq_before = clipboard_sequence_number();
+
+    wait_for_modifiers_release().await;
+    release_stuck_modifiers();
+    send_ctrl_key(VK_C).await?;
+
+    let mut changed = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if clipboard_sequence_number() != seq_before {
+            changed = true;
+            break;
+        }
+    }
+
+    if !changed {
+        return Err("Select text first".to_string());
+    }
+
+    let selected = read_clipboard_text().unwrap_or_default().trim().to_string();
+    if selected.is_empty() {
+        if let Some(prev) = &original {
+            let _ = write_clipboard_text(prev);
+        }
+        return Err("Select text first".to_string());
+    }
+
+    Ok((selected, original))
+}
+
+/// Replaces selection in the target window only if it is still focused.
+/// Returns `Ok(true)` if pasted in place, `Ok(false)` if window changed (result copied only).
+pub async fn replace_selection_if_focused(
+    text: &str,
+    target_hwnd: isize,
+) -> Result<bool, String> {
+    write_clipboard_text(text)?;
+    let current = capture_foreground_window();
+    if target_hwnd != 0 && current.hwnd != target_hwnd {
+        return Ok(false);
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_for_modifiers_release().await;
+    release_stuck_modifiers();
+    send_ctrl_key(VK_V).await?;
+    Ok(true)
 }
 
 pub async fn paste_text(
@@ -325,10 +402,14 @@ fn release_stuck_modifiers() {
 }
 
 async fn send_ctrl_v() -> Result<(), String> {
+    send_ctrl_key(VK_V).await
+}
+
+async fn send_ctrl_key(key: VIRTUAL_KEY) -> Result<(), String> {
     let steps = [
         key_input(VK_LCONTROL, false),
-        key_input(VK_V, false),
-        key_input(VK_V, true),
+        key_input(key, false),
+        key_input(key, true),
         key_input(VK_LCONTROL, true),
     ];
 

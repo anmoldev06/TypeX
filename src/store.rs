@@ -40,6 +40,16 @@ pub struct Settings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub auto_update_on_launch: bool,
+    #[serde(default = "default_true")]
+    pub text_fix_enabled: bool,
+    #[serde(default = "default_fix_hotkey_hinglish")]
+    pub fix_hotkey_hinglish: String,
+    #[serde(default = "default_fix_hotkey_hindi")]
+    pub fix_hotkey_hindi: String,
+    #[serde(default = "default_fix_hotkey_english")]
+    pub fix_hotkey_english: String,
+    #[serde(default = "default_fix_prompt")]
+    pub fix_prompt: String,
 }
 
 fn default_whisper_model() -> String {
@@ -47,7 +57,7 @@ fn default_whisper_model() -> String {
 }
 
 fn default_llm_model() -> String {
-    "llama-3.1-8b-instant".to_string()
+    "qwen/qwen3.8-27b".to_string()
 }
 
 fn default_language() -> String {
@@ -78,6 +88,22 @@ fn default_cleanup_system_prompt() -> String {
     crate::groq::default_cleanup_base_prompt()
 }
 
+fn default_fix_hotkey_hinglish() -> String {
+    "CommandOrControl+Shift+S".to_string()
+}
+
+fn default_fix_hotkey_hindi() -> String {
+    "CommandOrControl+Shift+H".to_string()
+}
+
+fn default_fix_hotkey_english() -> String {
+    "CommandOrControl+Shift+E".to_string()
+}
+
+fn default_fix_prompt() -> String {
+    crate::groq::default_simplify_prompt()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -98,6 +124,11 @@ impl Default for Settings {
             launch_on_startup: false,
             auto_check_updates: true,
             auto_update_on_launch: false,
+            text_fix_enabled: true,
+            fix_hotkey_hinglish: default_fix_hotkey_hinglish(),
+            fix_hotkey_hindi: default_fix_hotkey_hindi(),
+            fix_hotkey_english: default_fix_hotkey_english(),
+            fix_prompt: default_fix_prompt(),
         }
     }
 }
