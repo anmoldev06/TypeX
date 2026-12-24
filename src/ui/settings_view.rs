@@ -18,24 +18,35 @@ const ALL_LANGUAGES: [(&str, &str); 11] = [
     ("ko", "Korean"),
 ];
 
-const DEFAULT_WHISPER_MODELS: [&str; 3] = [
+const DEFAULT_WHISPER_MODELS: [&str; 2] = [
     "whisper-large-v3-turbo",
     "whisper-large-v3",
-    "distil-whisper-large-v3-en",
 ];
 
-const DEFAULT_LLM_MODELS: [&str; 4] = [
+const DEFAULT_LLM_MODELS: [&str; 2] = [
     "llama-3.1-8b-instant",
     "llama-3.3-70b-versatile",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3-32b",
 ];
+
+fn is_chat_llm_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !lower.contains("whisper")
+        && !lower.contains("tts")
+        && !lower.contains("orpheus")
+        && !lower.contains("playai")
+        && !lower.contains("guard")
+        && !lower.contains("safeguard")
+        && !lower.contains("embed")
+        && !lower.contains("rerank")
+        && !lower.contains("moderation")
+}
 
 #[derive(Default)]
 pub struct SettingsViewState {
     pub draft: Option<Settings>,
     pub show_api_key: bool,
     pub testing_connection: bool,
+    pub models_auto_fetched: bool,
     pub live_models: Vec<String>,
     pub input_devices: Option<Vec<String>>,
     pub recording_hotkey: bool,
@@ -66,6 +77,16 @@ impl SettingsViewState {
         };
 
         let draft = self.draft.get_or_insert_with(|| saved.clone());
+
+        if !self.models_auto_fetched
+            && !self.testing_connection
+            && self.live_models.is_empty()
+            && !draft.groq_api_key.trim().is_empty()
+        {
+            self.models_auto_fetched = true;
+            self.testing_connection = true;
+            engine.test_groq_connection(draft.groq_api_key.clone());
+        }
 
         ui.heading(egui::RichText::new("Settings").color(theme::INK).size(22.0));
         ui.label(
@@ -194,27 +215,43 @@ impl SettingsViewState {
 
                 ui.add_space(12.0);
 
-                let mut whisper_options: Vec<String> =
-                    DEFAULT_WHISPER_MODELS.iter().map(|s| s.to_string()).collect();
-                for m in &self.live_models {
-                    if m.to_lowercase().contains("whisper") && !whisper_options.contains(m) {
-                        whisper_options.push(m.clone());
-                    }
-                }
-                if !draft.whisper_model.is_empty() && !whisper_options.contains(&draft.whisper_model) {
+                let has_live = !self.live_models.is_empty();
+                let mut whisper_options: Vec<String> = if has_live {
+                    self.live_models
+                        .iter()
+                        .filter(|m| m.to_ascii_lowercase().contains("whisper"))
+                        .cloned()
+                        .collect()
+                } else {
+                    DEFAULT_WHISPER_MODELS.iter().map(|s| s.to_string()).collect()
+                };
+                if has_live && !whisper_options.is_empty() && !whisper_options.contains(&draft.whisper_model) {
+                    // Preserve visibility of the stale model while letting user replace it cleanly.
+                } else if !has_live && !draft.whisper_model.is_empty() && !whisper_options.contains(&draft.whisper_model) {
                     whisper_options.push(draft.whisper_model.clone());
                 }
 
-                let mut llm_options: Vec<String> =
-                    DEFAULT_LLM_MODELS.iter().map(|s| s.to_string()).collect();
-                for m in &self.live_models {
-                    if !m.to_lowercase().contains("whisper") && !llm_options.contains(m) {
-                        llm_options.push(m.clone());
-                    }
-                }
-                if !draft.llm_model.is_empty() && !llm_options.contains(&draft.llm_model) {
+                let mut llm_options: Vec<String> = if has_live {
+                    self.live_models
+                        .iter()
+                        .filter(|m| is_chat_llm_model(m))
+                        .cloned()
+                        .collect()
+                } else {
+                    DEFAULT_LLM_MODELS.iter().map(|s| s.to_string()).collect()
+                };
+                if !has_live && !draft.llm_model.is_empty() && !llm_options.contains(&draft.llm_model) {
                     llm_options.push(draft.llm_model.clone());
                 }
+
+                let whisper_stale = has_live
+                    && !draft.whisper_model.is_empty()
+                    && !whisper_options.is_empty()
+                    && !whisper_options.contains(&draft.whisper_model);
+                let llm_stale = has_live
+                    && !draft.llm_model.is_empty()
+                    && !llm_options.is_empty()
+                    && !llm_options.contains(&draft.llm_model);
 
                 ui.columns(2, |cols| {
                     cols[0].label(egui::RichText::new("Whisper Model").color(theme::BODY).size(12.5));
@@ -232,6 +269,13 @@ impl SettingsViewState {
                                 }
                             }
                         });
+                    if whisper_stale {
+                        cols[0].label(
+                            egui::RichText::new("Not found in live Groq models — pick one above")
+                                .color(theme::ROSE)
+                                .size(11.0),
+                        );
+                    }
                     cols[0].add_space(4.0);
                     if cols[0]
                         .add_sized(
@@ -259,6 +303,13 @@ impl SettingsViewState {
                                 }
                             }
                         });
+                    if llm_stale {
+                        cols[1].label(
+                            egui::RichText::new("Not found in live Groq models — pick one above")
+                                .color(theme::ROSE)
+                                .size(11.0),
+                        );
+                    }
                     cols[1].add_space(4.0);
                     if cols[1]
                         .add_sized(
