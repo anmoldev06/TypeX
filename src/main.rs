@@ -11,7 +11,9 @@ use eframe::egui::{self, ColorImage, Rounding, Stroke, TextureHandle, TextureOpt
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImage, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{
+    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -292,9 +294,7 @@ fn run_tray_host(start_minimized: bool) {
                 ev,
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
                     ..
                 }
             ) {
@@ -706,6 +706,10 @@ impl eframe::App for TypeXUiApp {
 }
 
 fn run_ui_window() -> eframe::Result<()> {
+    let Some(_ui_guard) = sys_win::acquire_ui_single_instance() else {
+        return Ok(());
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 740.0])
         .with_min_inner_size([880.0, 600.0]);

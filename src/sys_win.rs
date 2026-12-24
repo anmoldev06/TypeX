@@ -63,6 +63,25 @@ pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<Single
     }
 }
 
+/// Ensures only one `TypeX --ui` dashboard window exists at a time.
+/// If another UI instance is already running or starting up, focuses it and returns `None`.
+pub fn acquire_ui_single_instance() -> Option<SingleInstanceGuard> {
+    let name: Vec<u16> = "Local\\TypeX_UiInstance_Mutex_v1\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            crate::paste::restore_window_by_title("TypeX");
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
 /// Hints Windows to trim unused working-set pages when minimized/hidden to tray.
 pub fn trim_working_set() {
     unsafe {

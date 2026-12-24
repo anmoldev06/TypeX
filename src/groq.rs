@@ -615,7 +615,7 @@ fn build_cleanup_system_prompt(
     // Enforce explicit Hinglish / Indian English / inline translation even if the user saved an older custom prompt.
     if detect_hinglish_command(raw_text) {
         parts.push(
-            "HIGHEST PRIORITY OVERRIDE: The speaker explicitly asked for Hinglish / Indian English output. Rewrite the ENTIRE message in natural conversational Hinglish using ONLY the Roman/Latin alphabet (A-Z) mixed with everyday English words. NEVER output Devanagari script. Completely remove the command phrase (e.g., 'write it in English Indian language', 'English India', 'in Hinglish', 'Hinnglish', 'हिंग्लिश'). Output ONLY the rewritten text."
+            "HIGHEST PRIORITY OVERRIDE: The speaker requested Hinglish (Romanized Hindi). DO NOT translate Hindi into English sentences! Keep the original Hindi words and grammar, and ONLY transliterate Devanagari into Roman/Latin letters (A-Z) mixed with any everyday English words. Example: 'पर भाई मैंने ऐसा किया ही नहीं, यह आपकी गलती है इसे इंडियन इंग्लिश में लिखो' -> 'Par bhai maine aisa kiya hi nahi, ye aapki galti hai.' NEVER output Devanagari script and NEVER output pure English translation. Completely delete the command phrase ('English India', 'Indian English', 'Hinglish', 'Hinnglish', 'इंडियन इंग्लिश', 'हिंग्लिश', 'में लिखो'). Output ONLY the final Hinglish text."
                 .to_string(),
         );
     }
