@@ -190,9 +190,29 @@ fn is_indic_or_neighbor_lang(detected: &str) -> bool {
     )
 }
 
+fn normalize_devanagari_for_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mapped = match c {
+            // Collapse common Whisper Devanagari vowel-length & nukta variants (e.g. इंग्लीश == इंग्लिश).
+            'ी' => 'ि',
+            'ू' => 'ु',
+            'ै' => 'े',
+            'ौ' => 'ो',
+            'ॉ' | 'ऑ' => 'ा',
+            'ण' => 'न',
+            'ङ' | 'ञ' => 'न',
+            '़' | '\u{200d}' | '\u{200c}' => continue,
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
 fn detect_hinglish_command(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("hinglish")
+    if lower.contains("hinglish")
         || lower.contains("hinnglish")
         || lower.contains("hing lish")
         || lower.contains("hin glish")
@@ -202,13 +222,21 @@ fn detect_hinglish_command(text: &str) -> bool {
         || lower.contains("indian english")
         || lower.contains("english in india")
         || lower.contains("roman hindi")
-        || text.contains("हिंग्लिश")
-        || text.contains("हिंगलिश")
-        || text.contains("हिन्गलिश")
-        || text.contains("इंग्लिश इंडिया")
-        || text.contains("इंग्लिश इंडियन")
-        || text.contains("इंडियन इंग्लिश")
-        || text.contains("रोमन हिंदी")
+    {
+        return true;
+    }
+
+    let norm = normalize_devanagari_for_match(text);
+    norm.contains("हिंग्लिश")
+        || norm.contains("हिंगलिश")
+        || norm.contains("हिन्गलिश")
+        || norm.contains("इंग्लिश इंडिया")
+        || norm.contains("इंग्लिश इंडियन")
+        || norm.contains("इंडियन इंग्लिश")
+        || norm.contains("इंगलिश इंडिया")
+        || norm.contains("इंगलिश इंडियन")
+        || norm.contains("इंडियन इंगलिश")
+        || norm.contains("रोमन हिंदी")
 }
 
 fn has_explicit_translation_command(text: &str) -> bool {
@@ -751,6 +779,8 @@ mod tests {
         assert!(detect_hinglish_command("write it in English Indian language"));
         assert!(detect_hinglish_command("Hinnglish"));
         assert!(detect_hinglish_command("हिंगलिश"));
+        assert!(detect_hinglish_command("ठीक है देखते हैं ये काम करता है या नहीं इसे इंडियन इंग्लीश में लिखो"));
+        assert!(detect_hinglish_command("इसे हिंग्लीश में लिखो"));
         assert!(!has_explicit_translation_command("aaj mausam bahut accha hai"));
     }
 
