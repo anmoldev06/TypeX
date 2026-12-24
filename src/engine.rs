@@ -366,6 +366,16 @@ impl DictationEngine {
         paste::write_clipboard_text(text)
     }
 
+    pub fn warm_up_audio(&self) {
+        let mic = self.get_state().settings.input_device;
+        let preferred = if mic.trim().is_empty() {
+            None
+        } else {
+            Some(mic.as_str())
+        };
+        self.core.recorder.warm_up(preferred);
+    }
+
     pub fn start_dictation(&self) -> Result<(), String> {
         let target = paste::capture_foreground_window();
         let app_name = if target.process_name.is_empty() {
@@ -734,11 +744,10 @@ impl DictationEngine {
             let tx = core.event_tx.clone();
             let last_pct = std::sync::atomic::AtomicU64::new(u64::MAX);
             let res = updater::download_installer(&core.http, &info, |downloaded, total| {
-                let bucket = if total > 0 {
-                    (downloaded.saturating_mul(100)) / total
-                } else {
-                    downloaded / (256 * 1024)
-                };
+                let bucket = downloaded
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(downloaded / (256 * 1024));
                 if last_pct.swap(bucket, Ordering::Relaxed) != bucket {
                     let _ = tx.send(EngineEvent::UpdateProgress { downloaded, total });
                     core.notify_ui();
@@ -896,5 +905,20 @@ fn parse_key_code(key: &str) -> Option<Code> {
         "equal" | "=" => Some(Code::Equal),
         "backquote" | "`" => Some(Code::Backquote),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hotkey_supports_modifiers_and_presets() {
+        assert!(DictationEngine::parse_hotkey("Alt+Space").is_ok());
+        assert!(DictationEngine::parse_hotkey("CommandOrControl+Space").is_ok());
+        assert!(DictationEngine::parse_hotkey("Ctrl+Shift+F9").is_ok());
+        assert!(DictationEngine::parse_hotkey("").is_err());
+        assert!(DictationEngine::parse_hotkey("Bogus+Space").is_err());
+        assert!(DictationEngine::parse_hotkey("Alt+NotAKey").is_err());
     }
 }

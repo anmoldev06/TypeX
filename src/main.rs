@@ -18,7 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, CREATESTRUCTW,
-    GWLP_USERDATA, MSG, WM_CREATE, WNDCLASSW,
+    GWLP_USERDATA, MSG, WM_CREATE, WM_NCDESTROY, WNDCLASSW,
 };
 
 use typex::engine::{DictationEngine, EngineEvent};
@@ -137,6 +137,8 @@ unsafe extern "system" fn tray_host_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            // SAFETY: lparam points to CREATESTRUCTW supplied by CreateWindowExW;
+            // lpCreateParams is the leaked Box<TrayHostCtx> freed in WM_NCDESTROY.
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             LRESULT(0)
@@ -190,11 +192,22 @@ unsafe extern "system" fn tray_host_wnd_proc(
             let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
                 as *const TrayHostCtx;
             if !ptr.is_null() {
+                // SAFETY: ptr is owned by this window until WM_NCDESTROY.
                 let host = &*ptr;
                 host.engine.cancel_dictation();
             }
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *mut TrayHostCtx;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                // SAFETY: ptr originated from Box::into_raw in run_tray_host and is reclaimed once here.
+                drop(Box::from_raw(ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -206,6 +219,7 @@ fn run_tray_host(start_minimized: bool) {
     };
 
     let engine = Arc::new(DictationEngine::new().expect("Failed to initialize DictationEngine"));
+    engine.warm_up_audio();
     let capsule = WinCapsuleHandle::spawn(Arc::clone(&engine));
     engine.set_capsule(capsule);
 
@@ -476,9 +490,9 @@ impl eframe::App for TypeXUiApp {
 
         self.poll_engine_events();
 
-        let had_click = ctx.input(|i| i.pointer.any_released());
-        if had_click {
-            sys_win::post_to_tray_host(WM_APP_RELOAD_STATE);
+        // Only refresh cached state in memory when user interacts — do NOT spam
+        // WM_APP_RELOAD_STATE (which reads disk and re-registers the global hotkey).
+        if ctx.input(|i| i.pointer.any_released()) {
             self.cached_state = self.engine.get_state();
         }
 

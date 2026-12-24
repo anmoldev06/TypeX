@@ -2,10 +2,11 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_RELEASES_API: &str = "https://api.github.com/repos/anmoldev06/TypeX/releases/latest";
@@ -215,8 +216,9 @@ pub async fn download_installer(
     }
 
     let total = resp.content_length().unwrap_or(info.asset_size);
-    let mut file =
-        File::create(&part_path).map_err(|e| format!("Failed to create temp installer: {e}"))?;
+    let mut file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("Failed to create temp installer: {e}"))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
 
@@ -226,37 +228,44 @@ pub async fn download_installer(
         .map_err(|e| format!("Download interrupted: {e}"))?
     {
         file.write_all(&chunk)
+            .await
             .map_err(|e| format!("Failed to write update chunk: {e}"))?;
         hasher.update(&chunk);
         downloaded += chunk.len() as u64;
         on_progress(downloaded, total);
     }
     file.flush()
+        .await
         .map_err(|e| format!("Failed to flush installer file: {e}"))?;
     drop(file);
 
     if downloaded == 0 {
-        let _ = fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err("Downloaded installer is empty.".to_string());
     }
 
-    if let Err(err) = verify_pe_header(&part_path) {
-        let _ = fs::remove_file(&part_path);
+    let check_path = part_path.clone();
+    let header_res = tokio::task::spawn_blocking(move || verify_pe_header(&check_path))
+        .await
+        .map_err(|e| format!("Header check task failed: {e}"))?;
+    if let Err(err) = header_res {
+        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(err);
     }
 
     if let Some(expected) = expected_hash {
         let actual = format!("{:x}", hasher.finalize());
         if actual != expected {
-            let _ = fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err("SHA-256 verification failed. Update download was discarded.".to_string());
         }
     }
 
     if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
+        let _ = tokio::fs::remove_file(&final_path).await;
     }
-    fs::rename(&part_path, &final_path)
+    tokio::fs::rename(&part_path, &final_path)
+        .await
         .map_err(|e| format!("Failed to finalize installer file: {e}"))?;
 
     Ok(final_path)
@@ -288,7 +297,15 @@ pub fn launch_installer_script(installer_path: &Path) -> Result<(), String> {
     let script = format!(
         "@echo off\r\n\
 setlocal\r\n\
-timeout /t 2 /nobreak >nul\r\n\
+set TRIES=0\r\n\
+:wait_loop\r\n\
+tasklist /FI \"IMAGENAME eq typex.exe\" /NH 2>nul | find /I \"typex.exe\" >nul\r\n\
+if errorlevel 1 goto run_setup\r\n\
+set /a TRIES+=1\r\n\
+if %TRIES% GEQ 15 goto run_setup\r\n\
+timeout /t 1 /nobreak >nul\r\n\
+goto wait_loop\r\n\
+:run_setup\r\n\
 \"{installer_str}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=\"{log_str}\"\r\n\
 set EXITCODE=%ERRORLEVEL%\r\n\
 if not \"%EXITCODE%\"==\"0\" (\r\n\

@@ -54,10 +54,8 @@ pub fn acquire_single_instance_or_focus(restore_existing: bool) -> Option<Single
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            if restore_existing {
-                if !post_to_tray_host(WM_APP_SHOW_UI) {
-                    crate::paste::restore_window_by_title("TypeX");
-                }
+            if restore_existing && !post_to_tray_host(WM_APP_SHOW_UI) {
+                crate::paste::restore_window_by_title("TypeX");
             }
             return None;
         }

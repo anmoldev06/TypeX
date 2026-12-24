@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW,
     RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CREATE, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CREATE, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::engine::{CapsulePhase, DictationEngine};
@@ -196,6 +196,8 @@ unsafe extern "system" fn capsule_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            // SAFETY: lparam points to CREATESTRUCTW supplied by CreateWindowExW;
+            // lpCreateParams is the Box<WindowCtx> reclaimed in WM_NCDESTROY.
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                 hwnd,
@@ -203,6 +205,20 @@ unsafe extern "system" fn capsule_wnd_proc(
                 cs.lpCreateParams as isize,
             );
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                as *mut WindowCtx;
+            if !ptr.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    0,
+                );
+                // SAFETY: ptr originated from Box::into_raw in WinCapsuleHandle::spawn.
+                drop(Box::from_raw(ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_UPDATE => {
             let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)

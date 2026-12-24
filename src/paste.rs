@@ -83,6 +83,10 @@ pub fn apply_exe_icon_to_window(title: &str) {
         let Ok(hinst) = GetModuleHandleW(None) else {
             return;
         };
+        #[expect(
+            clippy::manual_dangling_ptr,
+            reason = "Win32 MAKEINTRESOURCEW(1) integer icon resource ID"
+        )]
         let Ok(hicon) = LoadIconW(hinst, PCWSTR(1usize as *const u16)) else {
             return;
         };

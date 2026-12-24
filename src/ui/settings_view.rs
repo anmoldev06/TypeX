@@ -31,6 +31,7 @@ const DEFAULT_LLM_MODELS: [&str; 4] = [
     "qwen/qwen3-32b",
 ];
 
+#[derive(Default)]
 pub struct SettingsViewState {
     pub draft: Option<Settings>,
     pub show_api_key: bool,
@@ -47,28 +48,6 @@ pub struct SettingsViewState {
     pub update_status: Option<(String, bool)>,
     pub update_downloaded: u64,
     pub update_total: u64,
-}
-
-impl Default for SettingsViewState {
-    fn default() -> Self {
-        Self {
-            draft: None,
-            show_api_key: false,
-            testing_connection: false,
-            live_models: Vec::new(),
-            input_devices: None,
-            recording_hotkey: false,
-            status_msg: None,
-            checking_update: false,
-            updating: false,
-            update_checked_once: false,
-            auto_update_triggered: false,
-            available_update: None,
-            update_status: None,
-            update_downloaded: 0,
-            update_total: 0,
-        }
-    }
 }
 
 pub struct SettingsAction {
@@ -140,8 +119,8 @@ impl SettingsViewState {
 
             if let Some(res) = captured {
                 self.recording_hotkey = false;
-                match res {
-                    Ok(spec) => match DictationEngine::parse_hotkey(&spec) {
+                if let Ok(spec) = res {
+                    match DictationEngine::parse_hotkey(&spec) {
                         Ok(_) => {
                             draft.hotkey = spec.clone();
                             if let Err(e) = engine.save_settings(draft.clone()) {
@@ -154,8 +133,7 @@ impl SettingsViewState {
                         Err(e) => {
                             self.status_msg = Some((format!("Invalid hotkey: {e}"), true));
                         }
-                    },
-                    Err(_) => {}
+                    }
                 }
             }
         }

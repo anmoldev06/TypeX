@@ -687,3 +687,59 @@ fn language_code_to_label(code: &str) -> &str {
         other => other,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_inline_translation_commands() {
+        assert!(has_explicit_translation_command("kal milte hain write it in English"));
+        assert!(has_explicit_translation_command("मैं ठीक हूँ इसे इंग्लिश में लिखो"));
+        assert!(has_explicit_translation_command("bhai coffee pe milte hain english india"));
+        assert!(!has_explicit_translation_command("aaj mausam bahut accha hai"));
+    }
+
+    #[test]
+    fn detects_devanagari_script() {
+        assert!(contains_devanagari("नमस्ते दोस्त"));
+        assert!(!contains_devanagari("Hello world"));
+    }
+
+    #[test]
+    fn applies_enabled_snippets_case_insensitively() {
+        let snippets = vec![
+            Snippet {
+                id: "1".into(),
+                trigger: "my email".into(),
+                replacement: "dev@example.com".into(),
+                enabled: true,
+            },
+            Snippet {
+                id: "2".into(),
+                trigger: "disabled".into(),
+                replacement: "nope".into(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            apply_snippets_fallback("Send to MY EMAIL please (disabled)", &snippets),
+            "Send to dev@example.com please (disabled)"
+        );
+    }
+
+    #[test]
+    fn matches_app_rule_with_or_without_exe_suffix() {
+        let rules = vec![AppRule {
+            id: "1".into(),
+            process_name: "Code".into(),
+            app_label: "VS Code".into(),
+            instructions: "Use concise developer tone".into(),
+            enabled: true,
+        }];
+        let matched = find_matching_app_rule("code.exe", &rules);
+        assert!(matched.is_some());
+        assert_eq!(matched.unwrap().app_label, "VS Code");
+        assert!(find_matching_app_rule("notepad.exe", &rules).is_none());
+    }
+}

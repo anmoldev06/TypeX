@@ -90,20 +90,20 @@ impl TextViewState {
                         }
                     }
                     if is_listening {
-                        if ui.add(theme::danger_button("Stop Dictation")).clicked() {
-                            if !typex::sys_win::post_to_tray_host(
+                        if ui.add(theme::danger_button("Stop Dictation")).clicked()
+                            && !typex::sys_win::post_to_tray_host(
                                 typex::sys_win::WM_APP_STOP_DICTATION,
-                            ) {
-                                engine.stop_dictation();
-                            }
+                            )
+                        {
+                            engine.stop_dictation();
                         }
-                    } else if ui.add(theme::primary_button("Dictate")).clicked() {
-                        if !typex::sys_win::post_to_tray_host(
+                    } else if ui.add(theme::primary_button("Dictate")).clicked()
+                        && !typex::sys_win::post_to_tray_host(
                             typex::sys_win::WM_APP_START_DICTATION,
-                        ) {
-                            if let Err(e) = engine.start_dictation() {
-                                self.status_msg = Some((e, true));
-                            }
+                        )
+                    {
+                        if let Err(e) = engine.start_dictation() {
+                            self.status_msg = Some((e, true));
                         }
                     }
                 });
